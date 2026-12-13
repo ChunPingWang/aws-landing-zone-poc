@@ -27,7 +27,7 @@
 1. 使用者先向 **① 身分驗證服務** 登入，拿到一張通行證（token）。
 2. 帶著通行證送出換匯請求。請求先經過 **② 防火牆**，惡意內容（例如 SQL injection）在這裡就被擋下。
 3. 請求通過 **③ 網際網路閘道** 進入雲端的私有網路，抵達 **④ 負載平衡器**。這是整個系統唯一的入口。
-4. 負載平衡器把請求交給 **⑥ 容器平台** 裡的 `fx-exchange`。它檢查通行證，然後依序呼叫三個服務：扣臺幣、鎖定匯率、存入外幣。
+4. 負載平衡器把請求交給 **⑥ 容器平台** 裡的 `fx-exchange`。它檢查通行證，然後依序呼叫三個服務：扣臺幣、扣外幣頭寸、存入外幣。
    任何一步失敗，它會反向把已完成的步驟沖回（這就是 Saga）。
 5. 各服務要讀寫資料時，經過 **⑦ 網路交換中心** 連到另一個網路裡的 **⑧ 資料庫**。
 6. 過程中每個元件都留下紀錄，集中到下方的 **⑨–⑫ 監控與稽核**。
@@ -83,9 +83,13 @@
 | 項目 | 狀態 |
 |---|---|
 | 設計文件（v3） | ✅ |
-| CloudFormation templates | 規劃中 |
-| Java 微服務 | 規劃中 |
-| 部署／驗證／拆除腳本 | 規劃中 |
+| CloudFormation templates（11 個 stack） | ✅ 已完成，**尚未在 AWS 上實際部署** |
+| Java 微服務（4 個）與 k8s manifests | ✅ 已完成，已在本機 Docker 與 kind cluster 驗證 |
+| 部署／驗證／拆除腳本 | ✅ 已完成，**尚未在 AWS 上實際執行** |
+| 在 ap-east-2 實際部署並跑完 13 項驗證 | 待進行 |
+
+程式碼已齊全，但還沒有在真正的 AWS 帳號上跑過。第一次部署預期會遇到需要修正的地方；
+實作與設計文件的差異、尚未驗證的項目，見設計文件的[第 9 節](docs/landing-zone-fx-exchange-v3.md#9-實作現況與設計差異)。
 
 ## 文件
 
@@ -97,25 +101,44 @@
 
 ## 目錄結構
 
-標示「規劃中」的目錄尚未建立，會隨版本迭代加入。
-
 ```
 .
-├── docs/                    # 設計文件
-├── infra/                   # （規劃中）IaC
-│   └── cloudformation/      #   編號式 stack：00-bootstrap-iam … 70-observability
-├── services/                # （規劃中）Java 微服務，Gradle multi-module
-│   ├── common/
+├── docs/                    # 設計文件與架構圖
+├── infra/
+│   └── cloudformation/      # 編號式 stack：00-bootstrap-iam … 70-observability
+├── services/                # Java 微服務，Gradle multi-module
 │   ├── fx-exchange-service/ #   Saga orchestrator（Apache Camel），唯一對外的服務
 │   ├── twd-account-service/ #   臺幣帳戶扣款／回沖
-│   ├── fx-position-service/ #   鎖定匯率、外幣頭寸／釋放
-│   └── fcy-account-service/ #   外幣帳戶入帳／沖正
-├── k8s/                     # （規劃中）manifests：Deployment、Ingress、NetworkPolicy
-└── scripts/                 # （規劃中）
-    ├── deploy/              #   與 stack 同編號，含 01-preflight
-    ├── verify/              #   13 項驗證
-    └── teardown/            #   反向順序拆除
+│   ├── fx-position-service/ #   扣外幣頭寸／釋放
+│   ├── fcy-account-service/ #   外幣帳戶入帳／沖正
+│   ├── Dockerfile           #   四個服務共用，以 --build-arg SERVICE 指定
+│   └── docker-compose.yml   #   本機測試用，不需要 AWS
+├── k8s/                     # manifests：db-init Job、Deployment、NetworkPolicy、Ingress
+└── scripts/
+    ├── env.sh               #   共用設定（專案名稱、Region）與 helper
+    ├── deploy/              #   01-preflight、與 stack 同編號的腳本、75 / 80 / 85、all.sh
+    ├── verify/              #   verify.sh：13 項驗證
+    └── teardown/            #   反向順序拆除，含 all.sh
 ```
+
+### 部署單元一覽
+
+| 編號 | 內容 |
+|---|---|
+| `00-bootstrap-iam` | CloudFormation 用的 execution role |
+| `05-audit` | CloudTrail 與 log 用的 S3 bucket |
+| `10-network-app` | App VPC、subnets、IGW、NAT、Security Groups、Flow Logs |
+| `11-network-data` | Data VPC、subnets、NACL、Security Group、Flow Logs |
+| `12-transit-gateway` | Transit Gateway、attachments、route tables |
+| `20-data` | RDS PostgreSQL、Secrets Manager |
+| `30-identity` | Cognito User Pool、groups、app clients |
+| `40-registry` | ECR repositories |
+| `50-eks` | EKS cluster、node group、AWS Load Balancer Controller（Helm） |
+| `60-edge` | WAF web ACL 與 log |
+| `70-observability` | CloudWatch add-on、指標、告警、dashboard、預存查詢 |
+| `75-build-images` | 建置 4 個 image 並推送到 ECR（只有腳本） |
+| `80-apps` | 套用 k8s manifests，建立對外的 ALB（只有腳本） |
+| `85-seed-users` | 在 Cognito 建立兩個測試使用者（只有腳本） |
 
 ## 展示重點
 
@@ -127,12 +150,43 @@
 
 ## 使用方式
 
-部署、驗證、拆除腳本尚未提供。加入後的使用原則：
+### 只在本機跑微服務（不需要 AWS）
 
-1. Region（預設 `ap-east-2`）與專案名稱由環境變數提供，不寫死帳號資訊。
-2. 先執行 preflight，確認所需服務在 Region 內可用。
-3. `scripts/deploy/` 依編號順序執行，`scripts/verify/` 逐項驗證。
-4. 練習結束後執行 `scripts/teardown/`。EKS、NAT Gateway、Transit Gateway、RDS、ALB 皆按時計費。
+只需要 Docker。這個模式不驗證 JWT，用來觀察 Saga 的行為：
+
+```bash
+cd services
+docker compose up --build      # 第一次會下載相依套件，需要幾分鐘
+docker compose down -v         # 停止並清除資料
+```
+
+### 部署到 AWS
+
+需要的工具：`aws`（v2，已登入）、`kubectl`、`helm`、`docker`（已啟動）、`jq`、`curl`、`openssl`。
+帳號需先啟用台北 Region（ap-east-2）。
+
+```bash
+./scripts/deploy/01-preflight.sh     # 檢查工具、權限與 ap-east-2 的服務可用性，不會建立任何資源
+./scripts/deploy/all.sh              # 依序部署全部，約 50–60 分鐘
+./scripts/verify/verify.sh           # 執行驗證
+./scripts/teardown/all.sh            # 練習結束後拆除全部，約 30 分鐘
+```
+
+- **費用**：EKS、NAT Gateway、Transit Gateway、RDS、ALB 從建立起按時計費，練習結束務必執行 teardown。
+- 每個步驟也可以單獨執行（例如 `./scripts/deploy/10-network-app.sh`），且都可以重跑。
+- 專案名稱與 Region 由環境變數 `PROJECT`（預設 `lz-poc`）、`AWS_REGION`（預設 `ap-east-2`）決定，不寫死帳號資訊。
+- 各腳本可調整的環境變數寫在檔案開頭的註解。
+- 測試使用者的密碼存放在本機的 `~/.lz-poc/users.env`，不會進 repo。
+- Kubernetes API 只開放給部署當下的對外 IP；IP 變動後重跑 `50-eks.sh` 即可。
+
+### 驗證
+
+`verify.sh` 預設執行 11 項，全部只讀取狀態或送出一般的 API 請求。另外兩項會留下副作用，需要明確指定：
+
+| 參數 | 加跑的項目 | 副作用 |
+|---|---|---|
+| `--rate-limit` | 第 5 項：大量請求觸發 WAF 速率限制 | 之後幾分鐘內，這台電腦的 IP 會持續被 WAF 阻擋 |
+| `--cloudtrail` | 第 13 項：修改 Security Group 再改回，到 CloudTrail 找紀錄 | 短暫新增一條規則；紀錄可能延遲數分鐘才出現 |
 
 ## 參考
 

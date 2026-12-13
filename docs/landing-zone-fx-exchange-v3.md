@@ -3,6 +3,7 @@
 > 主角是 **AWS Landing Zone 的網路、安全與可觀測性**；微服務只是為了用到 EKS 等容器技術的載體。
 > 部署 Region：**台北（ap-east-2）**。
 > 本文件為完整版，取代 [v2](landing-zone-fx-exchange-v2.md)。[v1](fx-inward-saga.md)（外匯匯入）保留作為 long-running Saga 的進階參考，不在實作範圍。
+> 第 2–7 節是設計；實作後與設計不同的地方、尚未驗證的項目，記錄在[第 9 節](#9-實作現況與設計差異)。
 
 ## 1. v2 → v3 變更摘要
 
@@ -197,3 +198,44 @@ CloudFormation stack 與腳本採相同編號（沿用 `rbac-poc-on-aws-tutorial
 | 待查證（功能層級） | RDS PostgreSQL 可用版本與 instance type、EKS 可用的 node instance type 與 add-on 版本、WAF 關聯 ALB、跨 TGW 引用 Security Group、ALB 直接驗證 JWT |
 
 法規面（金管會雲端委外規範、資料落地）沿用 v1 的待查證項目，不影響 PoC 實作。
+
+## 9. 實作現況與設計差異
+
+記錄日期 2026-12-14。第 2–7 節保留原設計，這一節說明實作後的實際狀況；兩者不一致時以這一節為準。
+
+### 驗證到什麼程度
+
+| 範圍 | 狀態 |
+|---|---|
+| CloudFormation templates | 語法與跨 stack 的 export / import 已檢查；**尚未在 AWS 上部署** |
+| deploy / teardown / verify 腳本 | 以假的 `aws`、`kubectl`、`helm` 指令 dry-run 過流程；**尚未在 AWS 上執行** |
+| 微服務的 Saga | 已在本機 Docker 實測：成功、三個步驟各自失敗、下游停機、重複送出同一個 `txId` |
+| k8s manifests | 已在本機 kind cluster 實測：db-init Job、Deployment、NetworkPolicy（第 7、8 項的行為） |
+| DB 帳號隔離 | 已在本機實測：`twd_account` 帳號連不進 `fcy_account` 資料庫 |
+| ALB、WAF、Cognito、Transit Gateway、RDS、Flow Logs、CloudTrail | **未驗證**，需要實際部署 |
+
+### 與設計不同的地方
+
+| 設計（章節） | 實作 | 原因 |
+|---|---|---|
+| 第 2 步「鎖定匯率、扣外幣頭寸」（§2） | 匯率由 fx-exchange 以固定牌告價計算（USD 32.50、JPY 0.21、EUR 35.10）；第 2 步只扣外幣頭寸 | 第 1 步扣臺幣時就需要金額 |
+| 補償「已成功的步驟」（§2） | 結果不明的步驟（逾時、斷線、5xx）也一併補償；只有對方明確回 4xx 拒絕時才不補償。補償本身失敗時，整筆標為 `COMPENSATION_FAILED` | 下游可能已執行但回應沒送到；各服務的補償以 `txId` 去重，對沒做過的步驟補償是無害的 |
+| 正常換匯回 200（§6 第 3 項） | 回 201 與 `COMPLETED`；被補償回 422 與 `COMPENSATED`；補償失敗回 500 | — |
+| Logs 為 JSON 格式，帶 trace id（§5） | 純文字，每行帶 `txId=<值>`，可用 Logs Insights 以 `txId` 查詢；沒有 trace id | 保持微服務精簡 |
+| Logs 由 Fluent Bit 收集、Traces 由 OpenTelemetry Collector 轉送（§5、§7） | 兩者都交給 `amazon-cloudwatch-observability` add-on，不另外安裝元件 | add-on 已包含這兩項功能；其在 ap-east-2 的可用性待查證，不可用時可用 stack 參數關閉 |
+| Traces（§5） | 預設關閉，`ENABLE_TRACING=true` 才啟用（由 add-on 自動注入 agent） | 自動注入在 ap-east-2 是否可用待查證 |
+| ALB access logs 寫入 S3（§5） | 預設關閉，`ENABLE_ALB_ACCESS_LOGS=true` 才啟用 | bucket policy 所需的 principal 在 ap-east-2 待查證，設錯會讓 ALB 建立失敗 |
+| Metrics：Saga 成功數、補償數、各步驟延遲（§5） | **尚未實作**。目前的指標是 WAF、ALB、VPC Flow Logs 的 REJECT 數 | 留待下一步 |
+| Alarm：補償次數異常（§5） | 尚未實作。目前有 3 個平台層的 alarm（含 WAF 阻擋數異常），通知送到 SNS | 需要先有 Saga 指標 |
+| AWS Load Balancer Controller 在 `50-eks` stack 內（§7） | IAM role 在 stack 內，controller 本身由 `50-eks.sh` 以 Helm 安裝 | CloudFormation 無法直接安裝 Helm chart |
+| — | 新增只有腳本的三個步驟：`75-build-images`、`80-apps`、`85-seed-users` | 對應 §7 所說的 build image、套用 manifests、建立測試使用者 |
+
+### 設計文件沒有寫到的實作決定
+
+- **三個下游服務不驗證 JWT**，由 NetworkPolicy 保護（只接受來自 fx-exchange 的連線）。
+- **每個服務 1 個 replica**。
+- **Cognito groups**：`FX_CUSTOMER` 可以送出換匯，`FX_VIEWER` 只能查詢（用來示範第 2 項的 403）。
+- **資料庫帳號**：RDS 的 master 密碼由 RDS 自行管理；db-init Job 建立各服務的 database 與帳號後，cluster 內的 master 密碼 Secret 立即刪除。
+- **第 12 項的失敗情境以測試資料達成**，不在程式內加入故障注入的開關：例如幣別與外幣帳戶不符會讓第 3 步失敗，EUR 頭寸不足會讓第 2 步失敗。
+- **驗證腳本的第 5、13 項需要明確指定參數**（`--rate-limit`、`--cloudtrail`），因為會留下副作用。
+- **CloudFormation 透過 execution role 建立資源**（`00-bootstrap-iam`），該 role 目前為 AdministratorAccess；正式環境應縮小權限。

@@ -43,10 +43,24 @@
 - ap-east-2 服務與功能可用性：清單見 v3 文件第 8 節（2026-12-13 查證）。部署前由 preflight 腳本實際檢查。
 - 金管會雲端委外規範、資料落地限制（不影響 PoC 實作）
 
+## 目前狀態（2026-12-14）
+- 已完成：11 個 CloudFormation stack、deploy / teardown / verify 腳本、4 個 Java 微服務、k8s manifests。
+- 已驗證：template 語法與跨 stack 引用、腳本 dry-run；微服務在本機 docker compose 與 kind cluster 上的
+  Saga、補償、NetworkPolicy、DB 帳號隔離。
+- **尚未在真正的 AWS 上執行過任何東西**。實作與設計的差異、未驗證項目見 v3 文件第 9 節。
+- 腳本慣例：所有腳本 `source scripts/env.sh`；需相容 macOS 內建的 bash 3.2
+  （變數後接全形字元一律寫 `${var}`；空陣列用 `${arr[@]+"${arr[@]}"}`）。
+- 本機沒有 JDK，Java 一律在 Docker 內建置（`services/Dockerfile`、`services/docker-compose.yml`）。
+
 ## 建議下一步（由 Rex 決定）
-- [ ] `scripts/deploy/01-preflight`：檢查 ap-east-2 可用性
-- [ ] CloudFormation：audit、network（App / Data VPC）、Transit Gateway
-- [ ] CloudFormation：RDS、Cognito、ECR、EKS、WAF、observability
-- [ ] Java 微服務（由 `saga-camel` 改寫）與 k8s manifests
-- [ ] verify 腳本（v3 第 6 節的 13 項）
-- [ ] teardown 腳本
+- [x] `scripts/deploy/01-preflight`：檢查 ap-east-2 可用性
+- [x] CloudFormation：audit、network（App / Data VPC）、Transit Gateway
+- [x] CloudFormation：RDS、Cognito、ECR、EKS、WAF、observability
+- [x] Java 微服務（由 `saga-camel` 改寫）與 k8s manifests
+- [x] verify 腳本（v3 第 6 節的 13 項）
+- [x] teardown 腳本
+- [ ] 在 ap-east-2 實際部署（preflight → `deploy/all.sh` → `verify/verify.sh`），修正遇到的問題
+- [ ] 依實際結果更新 v3 文件第 8 節的「待查證」
+- [ ] Saga 業務指標（成功數、補償數、各步驟延遲）與 dashboard、alarm
+- [ ] 驗證 traces（`ENABLE_TRACING`）與 ALB access logs（`ENABLE_ALB_ACCESS_LOGS`）
+- [ ] 延伸：模擬地端的第三個 VPC

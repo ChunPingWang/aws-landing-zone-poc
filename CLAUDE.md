@@ -1,14 +1,18 @@
-# CLAUDE.md — AWS Landing Zone 教材：銀行 EKS + 微服務 + Saga（外匯匯入）
+# CLAUDE.md — AWS Landing Zone PoC：EKS + 線上換匯 Saga
 
 ## 專案背景
 - 作者：Rex（Application Architect / Consultant，台灣，服務銀行、製造、零售客戶）
-- 本 repo 是 **AWS Landing Zone 教材**，已有設計：
-  - 兩個 VPC（public / private subnet，外部 App 與 DB 分層），WAF 在前
-  - RDS PostgreSQL 做 OLTP；Redshift 做 OLAP（資料倉儲）
-  - 混合雲：地端資料中心經 Direct Connect 接 Transit Gateway
-  - 拆除（teardown）一律寫成 script
-- 本次延伸：**銀行情境 — EKS + 微服務 + Saga Pattern，以「外匯匯入處理」為例**
-- 詳細設計見 `docs/fx-inward-saga.md`
+- 本 repo 是 **AWS Landing Zone 教材／PoC**。**主角是 Landing Zone 的網路、安全與可觀測性**；
+  微服務只是為了用到 EKS 等容器技術的載體，細節越少越好。
+- 部署 Region：**台北 ap-east-2**
+- 現行設計：`docs/landing-zone-fx-exchange-v3.md`
+- 文件版本：
+  - v1 `docs/fx-inward-saga.md` — 外匯匯入（long-running Saga），僅作進階參考，不實作
+  - v2 `docs/landing-zone-fx-exchange-v2.md` — 單一 VPC 版，已被 v3 取代
+  - v3 `docs/landing-zone-fx-exchange-v3.md` — 現行
+- 參考 repo（Rex 自己的）：
+  - Saga：https://github.com/ChunPingWang/saga-camel （`main` 分支，HTTP 同步）
+  - AWS 部署：https://github.com/ChunPingWang/rbac-poc-on-aws-tutorial （編號式 CloudFormation stack + 腳本）
 
 ## 工作規則（重要）
 - **不要主動修改既有文件／runbook**；只有 Rex 明確要求才改。他提問時，在對話中回答並直接告訴他要執行什麼指令。
@@ -16,26 +20,33 @@
 - 文件以版本迭代（v1 → v2 …），不要一次性大改。
 - 語言：繁體中文說明，技術名詞保留英文。英文寫作時用「foreign exchange (FX)」。
 
-## 已定案的設計決策
-1. **「ALM 檢核」不放在單筆交易流程**。ALM 是 portfolio 層級（流動性缺口、LCR、幣別部位），由財務部／ALCO 管。
-   單筆流程改為「**頭寸通報 / 結售議價**」，ALM 以事件非同步餵入。
-2. **同存行（Nostro）入帳確認** 是常見步驟，但屬 **等待條件**（比對 MT910 / camt.054 / 對帳單），非同步呼叫；
-   對高信用往來行可在額度內「先解後收」（風險分級）。
-3. **AML／制裁名單掃描** 是每筆必經的 gate，hit 需人工覆核 → long-running step。
-4. **Saga 採 Orchestration**（人工步驟多、可能跨日）。候選：Temporal（EKS 上，可攜）vs AWS Step Functions（callback token）。
-5. **Idempotency key = SWIFT gpi UETR**。
-6. **入帳 = pivot transaction**：之後只能 forward retry；更正用沖正分錄，不做 rollback。
-7. 央行交易日報（次營業日）走批次，不放進 Saga。
-8. 服務間一致性：每個微服務 RDS PostgreSQL + **Transactional Outbox** → Amazon MSK。
+## 已定案的設計決策（v3）
+1. **範例情境 = 線上換匯（臺幣買外幣）**，3 步全同步：臺幣扣款 → 鎖定匯率／扣頭寸 → 外幣入帳。
+   外匯匯入（AML 人工覆核、Nostro 等待、客戶申報）太複雜，不在 PoC 範圍。
+2. **Saga 採 Orchestration，用 Apache Camel**，以 `saga-camel` 為藍本改名：
+   fx-exchange（orchestrator）、twd-account、fx-position、fcy-account。
+3. 服務間 **HTTP 同步**；不使用 MSK／Outbox relay。Idempotency key = orchestrator 產生的 `txId`。
+4. 技術棧：Java 21、Spring Boot 3.2、Apache Camel 4.x、Gradle。
+5. **單帳號實作**；多帳號（Control Tower / Organizations）只在文件說明。
+6. **IaC = CloudFormation + bash 腳本**，stack 與腳本同編號；deploy / verify / teardown 都寫成 script。
+7. **兩個 VPC + Transit Gateway**：App VPC（public：ALB、NAT；private：EKS）與 Data VPC（RDS；沒有 IGW、沒有 NAT）。
+   TGW 用每個 attachment 各自的 route table + 靜態路由。模擬地端的第三個 VPC 為延伸項目。
+8. **入口 = WAF → public ALB → EKS**；只有 fx-exchange 對外。
+9. **Cognito**：由服務本身驗證 JWT（Spring Security resource server），依 group 授權。
+10. **東西向**：Security Group、NACL、TGW route table、EKS NetworkPolicy（VPC CNI）、DB 帳號隔離。
+11. **可觀測性以 CloudWatch + X-Ray 為主**：CloudTrail、VPC / TGW Flow Logs、WAF / ALB / EKS / RDS logs；
+    微服務 logs（Fluent Bit）、traces（OpenTelemetry → X-Ray）、metrics（Micrometer → CloudWatch）、dashboard、alarm。
+    Prometheus 僅為備案。GuardDuty、Security Hub 本版不納入。
+12. PoC 簡化：單一 RDS instance（每服務一個 database 與帳號）、EKS public endpoint 限來源 IP、無網域時用 HTTP 80。
 
 ## 待查證（Open Questions）
-- 金管會對核心／外匯系統上雲的委外審查範圍與最新規範
-- 資料能否放置境外 Region；台灣 Region 的服務可用性
-- SWIFT 連線是否一律留地端（目前假設：SWIFT Alliance 留地端，經 MQ/API 介接雲上微服務）
+- ap-east-2 服務與功能可用性：清單見 v3 文件第 8 節（2026-12-13 查證）。部署前由 preflight 腳本實際檢查。
+- 金管會雲端委外規範、資料落地限制（不影響 PoC 實作）
 
 ## 建議下一步（由 Rex 決定）
-- [ ] Landing Zone 帳號結構 IaC（Control Tower / Organizations）
-- [ ] FX workload 帳號的 EKS cluster（Terraform 或 CDK — 待 Rex 選定）
-- [ ] Saga orchestrator PoC（Temporal vs Step Functions 擇一）
-- [ ] Outbox + MSK 範例服務
-- [ ] teardown script
+- [ ] `scripts/deploy/01-preflight`：檢查 ap-east-2 可用性
+- [ ] CloudFormation：audit、network（App / Data VPC）、Transit Gateway
+- [ ] CloudFormation：RDS、Cognito、ECR、EKS、WAF、observability
+- [ ] Java 微服務（由 `saga-camel` 改寫）與 k8s manifests
+- [ ] verify 腳本（v3 第 6 節的 13 項）
+- [ ] teardown 腳本

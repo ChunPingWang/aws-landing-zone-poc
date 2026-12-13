@@ -16,6 +16,8 @@ export AWS_PAGER=""
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export REPO_ROOT
 export CFN_DIR="$REPO_ROOT/infra/cloudformation"
+export K8S_DIR="$REPO_ROOT/k8s"
+export STATE_DIR="${STATE_DIR:-$HOME/.lz-poc}"    # 本機暫存（測試使用者的密碼），不會進 repo
 
 # Stack 名稱（與 infra/cloudformation 下的檔名同編號）
 export STACK_BOOTSTRAP="$PROJECT-00-bootstrap-iam"
@@ -31,6 +33,9 @@ export STACK_EDGE="$PROJECT-60-edge"
 export STACK_OBSERVABILITY="$PROJECT-70-observability"
 
 export EKS_CLUSTER="$PROJECT-eks"                 # 同時作為 kubeconfig 的 context 名稱
+export K8S_NAMESPACE="fx"
+export ALB_NAME="$PROJECT-alb"
+export SERVICES="fx-exchange-service twd-account-service fx-position-service fcy-account-service"
 
 C_RED='\033[0;31m'; C_GRN='\033[0;32m'; C_YLW='\033[1;33m'; C_BLU='\033[0;34m'; C_OFF='\033[0m'
 log()  { echo -e "${C_BLU}[$(date +%H:%M:%S)]${C_OFF} $*"; }
@@ -170,6 +175,20 @@ confirm_destroy() {
 # 之後的 kubectl / helm 一律明確指定這個 context，避免誤操作到其他 cluster。
 use_cluster() {
   aws eks update-kubeconfig --name "$EKS_CLUSTER" --alias "$EKS_CLUSTER" >/dev/null
+}
+
+# kc：對本專案的 cluster 與 namespace 執行 kubectl
+kc() { kubectl --context "$EKS_CLUSTER" --namespace "$K8S_NAMESPACE" "$@"; }
+
+# image_tag：image 的 tag，預設為目前的 git commit；用 IMAGE_TAG 可以指定
+image_tag() { echo "${IMAGE_TAG:-$(git -C "$REPO_ROOT" rev-parse --short HEAD)}"; }
+
+# alb_url：對外入口的網址；Ingress 尚未取得位址時回傳空字串
+alb_url() {
+  local host
+  host="$(kc get ingress fx-exchange -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+  [[ -n "$host" ]] && echo "http://${host}"
+  return 0
 }
 
 # remove_ingresses：刪除 cluster 內所有 Ingress，並等待它們建立的 ALB 消失。

@@ -1,0 +1,53 @@
+# 東西向隔離：namespace 內預設拒絕所有進入 pod 的連線，再逐條放行需要的路徑。
+#
+#   ALB ──► fx-exchange-service ──► twd-account-service
+#                               ├─► fx-position-service
+#                               └─► fcy-account-service
+#
+# 三個下游服務之間互相不通，也無法被 fx-exchange 以外的 pod 呼叫。
+# 這些下游服務本身沒有身分驗證，NetworkPolicy 就是它們的存取控制。
+#
+# 由 Amazon VPC CNI 執行（50-eks 的 add-on 設定 enableNetworkPolicy=true）。
+# 佔位字串 __PUBLIC_CIDR_A__ / __PUBLIC_CIDR_B__：App VPC 兩個 public subnet 的網段（ALB 所在）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: fx
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# ALB 以 pod IP 為目標（target-type: ip），所以 pod 看到的來源是 ALB 在 public subnet 的 IP
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-alb-to-fx-exchange
+  namespace: fx
+spec:
+  podSelector:
+    matchLabels: { app: fx-exchange-service }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: __PUBLIC_CIDR_A__ }
+        - ipBlock: { cidr: __PUBLIC_CIDR_B__ }
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-fx-exchange-to-participants
+  namespace: fx
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app, operator: In, values: [twd-account-service, fx-position-service, fcy-account-service] }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: fx-exchange-service }
+      ports:
+        - { protocol: TCP, port: 8080 }

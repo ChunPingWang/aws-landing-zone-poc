@@ -269,6 +269,8 @@ Outputs:
   AppSubnetIds:
     Value: !Join [',', [!Ref AppSubnetA, !Ref AppSubnetB]]
     Export: { Name: !Sub '${ProjectName}-app-private-subnets' }
+  PublicSubnetACidr: { Value: !Ref PublicSubnetACidr }
+  PublicSubnetBCidr: { Value: !Ref PublicSubnetBCidr }
   AppSubnetACidr: { Value: !Ref AppSubnetACidr, Export: { Name: !Sub '${ProjectName}-app-private-a-cidr' } }
   AppSubnetBCidr: { Value: !Ref AppSubnetBCidr, Export: { Name: !Sub '${ProjectName}-app-private-b-cidr' } }
   TgwSubnetIds:

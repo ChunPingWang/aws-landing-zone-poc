@@ -1,0 +1,42 @@
+# 以 RDS 管理者帳號替每個微服務建立專屬的 database 與帳號（執行 k8s/db-init/init.sh）。
+#
+# 為什麼用 Job：RDS 位於 Data VPC，只接受 App VPC private subnet 的連線，
+# 所以這件事只能從 cluster 裡面做，沒辦法從部署腳本所在的電腦直接連。
+#
+# 需要先存在（由 scripts/deploy/80-apps.sh 建立）：
+#   Secret db-master                管理者連線資訊 PGHOST / PGPORT / PGUSER / PGPASSWORD / PGSSLMODE
+#                                   （Job 完成後腳本會刪除它）
+#   Secret db-<服務>                各服務的 DB_NAME / DB_USERNAME / DB_PASSWORD
+#   ConfigMap db-init-script        k8s/db-init/init.sh
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-init
+  namespace: fx
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: db-init
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: psql
+          image: public.ecr.aws/docker/library/postgres:16-alpine
+          command: ["sh", "/scripts/init.sh"]
+          envFrom:
+            - secretRef: { name: db-master }
+            - { prefix: FX_EXCHANGE_, secretRef: { name: db-fx-exchange-service } }
+            - { prefix: TWD_ACCOUNT_, secretRef: { name: db-twd-account-service } }
+            - { prefix: FX_POSITION_, secretRef: { name: db-fx-position-service } }
+            - { prefix: FCY_ACCOUNT_, secretRef: { name: db-fcy-account-service } }
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: scripts
+          configMap: { name: db-init-script }

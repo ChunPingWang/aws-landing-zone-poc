@@ -1,0 +1,41 @@
+# 對外的唯一入口。AWS Load Balancer Controller 看到這個 Ingress 後，
+# 會在 public subnet 建立一個 internet-facing 的 ALB，並掛上 WAF web ACL。
+#
+# 只開放 /api 路徑到 fx-exchange-service；健康檢查等其他路徑不對外。
+#
+# 佔位字串（由 scripts/deploy/80-apps.sh 代換）：
+#   __ALB_NAME__        ALB 名稱
+#   __ALB_SG_ID__       10-network-app 建立的 alb-sg
+#   __WAF_ACL_ARN__     60-edge 建立的 web ACL
+#   __ALB_ATTRIBUTES__  ALB 屬性（是否啟用 access logs）
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: fx-exchange
+  namespace: fx
+  annotations:
+    alb.ingress.kubernetes.io/load-balancer-name: __ALB_NAME__
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    # PoC 沒有網域與憑證，所以只開 HTTP 80。正式環境必須改為 HTTPS 並加上 certificate-arn。
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    # 使用我們自己定義的 security group，不讓 controller 另外建立或修改規則：
+    # alb-sg 只能連到 node-sg 的 8080，node-sg 只接受來自 alb-sg 的 8080。
+    alb.ingress.kubernetes.io/security-groups: __ALB_SG_ID__
+    alb.ingress.kubernetes.io/manage-backend-security-group-rules: "false"
+    alb.ingress.kubernetes.io/wafv2-acl-arn: __WAF_ACL_ARN__
+    alb.ingress.kubernetes.io/healthcheck-path: /actuator/health/readiness
+    alb.ingress.kubernetes.io/success-codes: "200"
+    alb.ingress.kubernetes.io/load-balancer-attributes: __ALB_ATTRIBUTES__
+    alb.ingress.kubernetes.io/tags: Project=lz-poc
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: fx-exchange-service
+                port: { number: 8080 }

@@ -8,3 +8,4 @@ source "$(dirname "$0")/../env.sh"
 
 confirm_destroy "Cognito user pool 與所有使用者（${STACK_IDENTITY}）" "${1:-}"
 cfn_delete "$STACK_IDENTITY"
+rm -f "$STATE_DIR/users.env"        # 85-seed-users.sh 存在本機的測試使用者密碼

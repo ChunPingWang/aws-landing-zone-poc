@@ -1,0 +1,260 @@
+# 四個微服務的 Deployment 與 Service。
+#
+# 由 scripts/deploy/80-apps.sh 套用；套用前會把下列佔位字串換成實際的值：
+#   __REGISTRY__     ECR 的網址前綴（40-registry 的輸出）
+#   __IMAGE_TAG__    image tag（預設為 git commit）
+#   __OTEL_INJECT__  是否由 CloudWatch Observability add-on 自動注入 OpenTelemetry agent
+#
+# 四個服務都是 ClusterIP：沒有任何一個直接對外。對外的路徑只有 40-ingress.yaml 那一條。
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fx-exchange-service
+  namespace: fx
+  labels: { app: fx-exchange-service }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: fx-exchange-service }
+  template:
+    metadata:
+      labels: { app: fx-exchange-service }
+      annotations:
+        instrumentation.opentelemetry.io/inject-java: "__OTEL_INJECT__"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: __REGISTRY__/fx-exchange-service:__IMAGE_TAG__
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: fx-config }        # DB_HOST、DB_PORT、DB_SSLMODE、JWT_ISSUER_URI
+            - secretRef: { name: db-fx-exchange-service }   # DB_NAME、DB_USERNAME、DB_PASSWORD
+          startupProbe:                                # JVM 啟動較慢：最多等 150 秒
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { memory: 640Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }           # Tomcat 需要可寫入的暫存目錄
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fx-exchange-service
+  namespace: fx
+  labels: { app: fx-exchange-service }
+spec:
+  type: ClusterIP
+  selector: { app: fx-exchange-service }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: twd-account-service
+  namespace: fx
+  labels: { app: twd-account-service }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: twd-account-service }
+  template:
+    metadata:
+      labels: { app: twd-account-service }
+      annotations:
+        instrumentation.opentelemetry.io/inject-java: "__OTEL_INJECT__"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: __REGISTRY__/twd-account-service:__IMAGE_TAG__
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: fx-config }        # DB_HOST、DB_PORT、DB_SSLMODE、JWT_ISSUER_URI
+            - secretRef: { name: db-twd-account-service }   # DB_NAME、DB_USERNAME、DB_PASSWORD
+          startupProbe:                                # JVM 啟動較慢：最多等 150 秒
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { memory: 640Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }           # Tomcat 需要可寫入的暫存目錄
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: twd-account-service
+  namespace: fx
+  labels: { app: twd-account-service }
+spec:
+  type: ClusterIP
+  selector: { app: twd-account-service }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fx-position-service
+  namespace: fx
+  labels: { app: fx-position-service }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: fx-position-service }
+  template:
+    metadata:
+      labels: { app: fx-position-service }
+      annotations:
+        instrumentation.opentelemetry.io/inject-java: "__OTEL_INJECT__"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: __REGISTRY__/fx-position-service:__IMAGE_TAG__
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: fx-config }        # DB_HOST、DB_PORT、DB_SSLMODE、JWT_ISSUER_URI
+            - secretRef: { name: db-fx-position-service }   # DB_NAME、DB_USERNAME、DB_PASSWORD
+          startupProbe:                                # JVM 啟動較慢：最多等 150 秒
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { memory: 640Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }           # Tomcat 需要可寫入的暫存目錄
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fx-position-service
+  namespace: fx
+  labels: { app: fx-position-service }
+spec:
+  type: ClusterIP
+  selector: { app: fx-position-service }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fcy-account-service
+  namespace: fx
+  labels: { app: fcy-account-service }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: fcy-account-service }
+  template:
+    metadata:
+      labels: { app: fcy-account-service }
+      annotations:
+        instrumentation.opentelemetry.io/inject-java: "__OTEL_INJECT__"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: __REGISTRY__/fcy-account-service:__IMAGE_TAG__
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: fx-config }        # DB_HOST、DB_PORT、DB_SSLMODE、JWT_ISSUER_URI
+            - secretRef: { name: db-fcy-account-service }   # DB_NAME、DB_USERNAME、DB_PASSWORD
+          startupProbe:                                # JVM 啟動較慢：最多等 150 秒
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { memory: 640Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }           # Tomcat 需要可寫入的暫存目錄
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fcy-account-service
+  namespace: fx
+  labels: { app: fcy-account-service }
+spec:
+  type: ClusterIP
+  selector: { app: fcy-account-service }
+  ports:
+    - { name: http, port: 8080, targetPort: http }

@@ -188,6 +188,12 @@ docker compose down -v         # 停止並清除資料
 | `--rate-limit` | 第 5 項：大量請求觸發 WAF 速率限制 | 之後幾分鐘內，這台電腦的 IP 會持續被 WAF 阻擋 |
 | `--cloudtrail` | 第 13 項：修改 Security Group 再改回，到 CloudTrail 找紀錄 | 短暫新增一條規則；紀錄可能延遲數分鐘才出現 |
 
+## 授權
+
+程式碼與文件以 [MIT License](LICENSE) 釋出。
+架構圖中的 AWS 圖示屬於 Amazon Web Services，依其 [Architecture Icons](https://aws.amazon.com/architecture/icons/) 的使用條款用於架構圖；
+圖示套件本身不在 repo 內，要重新產生架構圖需自行下載，並以環境變數 `AWS_ICON_DIR` 指向解壓後的目錄。
+
 ## 參考
 
 - Saga 實作藍本：[saga-camel](https://github.com/ChunPingWang/saga-camel)

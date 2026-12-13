@@ -1,0 +1,281 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 10 - App VPC. Three subnet tiers across 2 AZs:
+  public (ALB, NAT only) / private-app (EKS nodes and pods) / tgw (Transit Gateway attachment).
+  Security groups: internet -> ALB -> EKS nodes. VPC Flow Logs enabled.
+  Routes towards the Data VPC are added by stack 12-transit-gateway.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  VpcCidr: { Type: String, Default: 10.0.0.0/16 }
+  PublicSubnetACidr: { Type: String, Default: 10.0.0.0/24 }
+  PublicSubnetBCidr: { Type: String, Default: 10.0.1.0/24 }
+  # /20：VPC CNI 讓每個 pod 佔用一個 subnet IP，private-app 要留足夠空間
+  AppSubnetACidr: { Type: String, Default: 10.0.16.0/20 }
+  AppSubnetBCidr: { Type: String, Default: 10.0.32.0/20 }
+  TgwSubnetACidr: { Type: String, Default: 10.0.255.0/28 }
+  TgwSubnetBCidr: { Type: String, Default: 10.0.255.16/28 }
+  NatGatewayCount:
+    Type: Number
+    Default: 1
+    AllowedValues: [1, 2]
+    Description: 1 = cost-optimised PoC, 2 = one NAT per AZ (production HA)
+  IngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Source CIDR allowed to reach the public ALB
+  AppPort:
+    Type: Number
+    Default: 8080
+    Description: Container port the ALB forwards to (fx-exchange-service)
+  FlowLogTrafficType:
+    Type: String
+    Default: ALL
+    AllowedValues: [ALL, REJECT, ACCEPT]
+  LogRetentionDays: { Type: Number, Default: 14 }
+
+Conditions:
+  TwoNat: !Equals [!Ref NatGatewayCount, 2]
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-vpc' }, { Key: Project, Value: !Ref ProjectName }]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-igw' }]
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw }
+
+  # ---------------- Subnets ----------------
+  # kubernetes.io/role/* tag：讓 AWS Load Balancer Controller 自動找到放 ALB 的 subnet
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref PublicSubnetACidr
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-app-public-a' }
+        - { Key: kubernetes.io/role/elb, Value: '1' }
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref PublicSubnetBCidr
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-app-public-b' }
+        - { Key: kubernetes.io/role/elb, Value: '1' }
+  AppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref AppSubnetACidr
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-app-private-a' }
+        - { Key: kubernetes.io/role/internal-elb, Value: '1' }
+  AppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref AppSubnetBCidr
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-app-private-b' }
+        - { Key: kubernetes.io/role/internal-elb, Value: '1' }
+  TgwSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref TgwSubnetACidr
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-tgw-a' }]
+  TgwSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref TgwSubnetBCidr
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-tgw-b' }]
+
+  # ---------------- Routing ----------------
+  PublicRt:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-public-rt' }] }
+  PublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: { RouteTableId: !Ref PublicRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw }
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRt }
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRt }
+
+  NatEipA:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwAttach
+    Properties: { Domain: vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-nat-a' }] }
+  NatA:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-nat-a' }]
+  NatEipB:
+    Type: AWS::EC2::EIP
+    Condition: TwoNat
+    DependsOn: IgwAttach
+    Properties: { Domain: vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-nat-b' }] }
+  NatB:
+    Type: AWS::EC2::NatGateway
+    Condition: TwoNat
+    Properties:
+      AllocationId: !GetAtt NatEipB.AllocationId
+      SubnetId: !Ref PublicSubnetB
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-nat-b' }]
+
+  # private-app：只出不進（經 NAT）
+  AppRtA:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-private-rt-a' }] }
+  AppRtB:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-private-rt-b' }] }
+  AppDefaultA:
+    Type: AWS::EC2::Route
+    Properties: { RouteTableId: !Ref AppRtA, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref NatA }
+  AppDefaultB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRtB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !If [TwoNat, !Ref NatB, !Ref NatA]
+  AppAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppSubnetA, RouteTableId: !Ref AppRtA }
+  AppAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppSubnetB, RouteTableId: !Ref AppRtB }
+
+  # tgw subnet：只放 TGW attachment ENI，只需要 VPC 內部（local）路由
+  TgwRt:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-app-tgw-rt' }] }
+  TgwAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref TgwSubnetA, RouteTableId: !Ref TgwRt }
+  TgwAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref TgwSubnetB, RouteTableId: !Ref TgwRt }
+
+  # S3 gateway endpoint（免費）：ECR image layer 存在 S3，不必經 NAT 計流量費
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref AppRtA, !Ref AppRtB]
+
+  # ---------------- Security groups ----------------
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public ALB - the only entry point from the internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref IngressCidr, Description: HTTP from allowed sources }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref IngressCidr, Description: HTTPS from allowed sources }
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-alb-sg' }]
+  # 附加在 EKS node 上（與 EKS 自動建立的 cluster security group 並存）。
+  # Egress 維持預設：SG 規則是聯集，cluster security group 本來就允許全部 egress，在這裡限制沒有效果。
+  NodeSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EKS nodes and pods - app port only reachable from the ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: !Ref AppPort, ToPort: !Ref AppPort, SourceSecurityGroupId: !Ref AlbSg, Description: from ALB }
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-node-sg' }]
+  # 獨立成一個資源以避免 AlbSg 與 NodeSg 互相參照；同時取代 AlbSg 預設的「全部放行」egress
+  AlbToNode:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSg
+      IpProtocol: tcp
+      FromPort: !Ref AppPort
+      ToPort: !Ref AppPort
+      DestinationSecurityGroupId: !Ref NodeSg
+      Description: to EKS pods
+
+  # ---------------- VPC Flow Logs ----------------
+  # 這個 role 由 11-network-data 與 12-transit-gateway 共用
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-flowlogs-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' } }
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/*'
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/app-vpc/flow-logs'
+      RetentionInDays: !Ref LogRetentionDays
+  FlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: !Ref FlowLogTrafficType
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+
+Outputs:
+  VpcId: { Value: !Ref Vpc, Export: { Name: !Sub '${ProjectName}-app-vpc-id' } }
+  VpcCidr: { Value: !Ref VpcCidr, Export: { Name: !Sub '${ProjectName}-app-vpc-cidr' } }
+  PublicSubnetIds:
+    Value: !Join [',', [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+    Export: { Name: !Sub '${ProjectName}-app-public-subnets' }
+  AppSubnetIds:
+    Value: !Join [',', [!Ref AppSubnetA, !Ref AppSubnetB]]
+    Export: { Name: !Sub '${ProjectName}-app-private-subnets' }
+  AppSubnetACidr: { Value: !Ref AppSubnetACidr, Export: { Name: !Sub '${ProjectName}-app-private-a-cidr' } }
+  AppSubnetBCidr: { Value: !Ref AppSubnetBCidr, Export: { Name: !Sub '${ProjectName}-app-private-b-cidr' } }
+  TgwSubnetIds:
+    Value: !Join [',', [!Ref TgwSubnetA, !Ref TgwSubnetB]]
+    Export: { Name: !Sub '${ProjectName}-app-tgw-subnets' }
+  AppRouteTableA: { Value: !Ref AppRtA, Export: { Name: !Sub '${ProjectName}-app-private-rt-a' } }
+  AppRouteTableB: { Value: !Ref AppRtB, Export: { Name: !Sub '${ProjectName}-app-private-rt-b' } }
+  AlbSgId: { Value: !Ref AlbSg, Export: { Name: !Sub '${ProjectName}-alb-sg' } }
+  NodeSgId: { Value: !Ref NodeSg, Export: { Name: !Sub '${ProjectName}-node-sg' } }
+  FlowLogRoleArn: { Value: !GetAtt FlowLogRole.Arn, Export: { Name: !Sub '${ProjectName}-flowlogs-role-arn' } }

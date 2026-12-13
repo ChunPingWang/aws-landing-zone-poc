@@ -1,0 +1,131 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 12 - Transit Gateway connecting the App VPC and the Data VPC.
+  Default route table association and propagation are disabled: each attachment gets its own
+  route table with static routes, so every reachable path is declared explicitly.
+  Also adds the VPC-side routes that point at the Transit Gateway. TGW Flow Logs optional.
+  Requires stacks 10-network-app and 11-network-data.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  EnableTgwFlowLogs:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Set to false if Transit Gateway Flow Logs are not available in the region
+  LogRetentionDays: { Type: Number, Default: 14 }
+
+Conditions:
+  TgwFlowLogs: !Equals [!Ref EnableTgwFlowLogs, 'true']
+
+Resources:
+  Tgw:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      Description: !Sub '${ProjectName} hub'
+      DefaultRouteTableAssociation: disable
+      DefaultRouteTablePropagation: disable
+      AutoAcceptSharedAttachments: disable
+      DnsSupport: enable
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-tgw' }, { Key: Project, Value: !Ref ProjectName }]
+
+  # ---------------- Attachments（每個 VPC 的 tgw subnet，各 AZ 一個 ENI） ----------------
+  AppAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !ImportValue { 'Fn::Sub': '${ProjectName}-app-vpc-id' }
+      SubnetIds: !Split [',', !ImportValue { 'Fn::Sub': '${ProjectName}-app-tgw-subnets' }]
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-tgw-att-app' }]
+  DataAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !ImportValue { 'Fn::Sub': '${ProjectName}-data-vpc-id' }
+      SubnetIds: !Split [',', !ImportValue { 'Fn::Sub': '${ProjectName}-data-tgw-subnets' }]
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-tgw-att-data' }]
+
+  # ---------------- TGW route tables ----------------
+  # 從 App VPC 進入 TGW 的流量查這張表：只能到 Data VPC
+  AppRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-tgw-rt-app' }]
+  AppRouteTableAssoc:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties: { TransitGatewayRouteTableId: !Ref AppRouteTable, TransitGatewayAttachmentId: !Ref AppAttachment }
+  AppToData:
+    Type: AWS::EC2::TransitGatewayRoute
+    Properties:
+      TransitGatewayRouteTableId: !Ref AppRouteTable
+      DestinationCidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-data-vpc-cidr' }
+      TransitGatewayAttachmentId: !Ref DataAttachment
+
+  # 從 Data VPC 進入 TGW 的流量查這張表：只能回 App VPC
+  DataRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-tgw-rt-data' }]
+  DataRouteTableAssoc:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties: { TransitGatewayRouteTableId: !Ref DataRouteTable, TransitGatewayAttachmentId: !Ref DataAttachment }
+  DataToApp:
+    Type: AWS::EC2::TransitGatewayRoute
+    Properties:
+      TransitGatewayRouteTableId: !Ref DataRouteTable
+      DestinationCidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-app-vpc-cidr' }
+      TransitGatewayAttachmentId: !Ref AppAttachment
+
+  # ---------------- VPC 端路由：把對方 VPC 的網段指向 TGW ----------------
+  # DependsOn attachment：VPC 必須先接上 TGW，路由才建得起來
+  AppRouteToDataA:
+    Type: AWS::EC2::Route
+    DependsOn: AppAttachment
+    Properties:
+      RouteTableId: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-rt-a' }
+      DestinationCidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-data-vpc-cidr' }
+      TransitGatewayId: !Ref Tgw
+  AppRouteToDataB:
+    Type: AWS::EC2::Route
+    DependsOn: AppAttachment
+    Properties:
+      RouteTableId: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-rt-b' }
+      DestinationCidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-data-vpc-cidr' }
+      TransitGatewayId: !Ref Tgw
+  DataRouteToApp:
+    Type: AWS::EC2::Route
+    DependsOn: DataAttachment
+    Properties:
+      RouteTableId: !ImportValue { 'Fn::Sub': '${ProjectName}-data-private-rt' }
+      DestinationCidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-app-vpc-cidr' }
+      TransitGatewayId: !Ref Tgw
+
+  # ---------------- TGW Flow Logs ----------------
+  # TGW flow log 沒有 TrafficType，彙總間隔固定 60 秒
+  TgwFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: TgwFlowLogs
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/tgw/flow-logs'
+      RetentionInDays: !Ref LogRetentionDays
+  TgwFlowLog:
+    Type: AWS::EC2::FlowLog
+    Condition: TgwFlowLogs
+    Properties:
+      ResourceId: !Ref Tgw
+      ResourceType: TransitGateway
+      MaxAggregationInterval: 60
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref TgwFlowLogGroup
+      DeliverLogsPermissionArn: !ImportValue { 'Fn::Sub': '${ProjectName}-flowlogs-role-arn' }
+
+Outputs:
+  TransitGatewayId: { Value: !Ref Tgw, Export: { Name: !Sub '${ProjectName}-tgw-id' } }
+  AppAttachmentId: { Value: !Ref AppAttachment }
+  DataAttachmentId: { Value: !Ref DataAttachment }
+  AppTgwRouteTableId: { Value: !Ref AppRouteTable, Export: { Name: !Sub '${ProjectName}-tgw-rt-app' } }
+  DataTgwRouteTableId: { Value: !Ref DataRouteTable, Export: { Name: !Sub '${ProjectName}-tgw-rt-data' } }

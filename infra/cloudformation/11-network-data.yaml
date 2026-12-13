@@ -1,0 +1,188 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 11 - Data VPC. Fully isolated: no Internet Gateway, no NAT Gateway.
+  private-data (RDS PostgreSQL) / tgw (Transit Gateway attachment) across 2 AZs.
+  Two layers in front of the database: Network ACL (stateless) and security group (stateful),
+  both only accept PostgreSQL from the App VPC private-app subnets.
+  The route back to the App VPC is added by stack 12-transit-gateway.
+  Requires stack 10-network-app.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  VpcCidr: { Type: String, Default: 10.1.0.0/16 }
+  DataSubnetACidr: { Type: String, Default: 10.1.0.0/24 }
+  DataSubnetBCidr: { Type: String, Default: 10.1.1.0/24 }
+  TgwSubnetACidr: { Type: String, Default: 10.1.255.0/28 }
+  TgwSubnetBCidr: { Type: String, Default: 10.1.255.16/28 }
+  DbPort: { Type: Number, Default: 5432 }
+  FlowLogTrafficType:
+    Type: String
+    Default: ALL
+    AllowedValues: [ALL, REJECT, ACCEPT]
+  LogRetentionDays: { Type: Number, Default: 14 }
+
+Resources:
+  # 這個 VPC 刻意沒有 InternetGateway 與 NatGateway 資源
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-vpc' }, { Key: Project, Value: !Ref ProjectName }]
+
+  # ---------------- Subnets ----------------
+  DataSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref DataSubnetACidr
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-private-a' }]
+  DataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref DataSubnetBCidr
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-private-b' }]
+  TgwSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref TgwSubnetACidr
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-tgw-a' }]
+  TgwSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref TgwSubnetBCidr
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-tgw-b' }]
+
+  # ---------------- Routing ----------------
+  # 沒有 0.0.0.0/0；唯一的非 local 路由（往 App VPC）由 12-transit-gateway 加入
+  DataRt:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-private-rt' }] }
+  DataAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref DataSubnetA, RouteTableId: !Ref DataRt }
+  DataAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref DataSubnetB, RouteTableId: !Ref DataRt }
+  TgwRt:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-tgw-rt' }] }
+  TgwAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref TgwSubnetA, RouteTableId: !Ref TgwRt }
+  TgwAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref TgwSubnetB, RouteTableId: !Ref TgwRt }
+
+  # ---------------- Network ACL（stateless：進、出都要明確放行） ----------------
+  # TGW 不做 NAT，所以這裡看到的來源 IP 就是 App VPC 內 pod 的 IP
+  DataNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${ProjectName}-data-nacl' }] }
+  DataNaclInA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNacl
+      RuleNumber: 100
+      Egress: false
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-a-cidr' }
+      PortRange: { From: !Ref DbPort, To: !Ref DbPort }
+  DataNaclInB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNacl
+      RuleNumber: 110
+      Egress: false
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-b-cidr' }
+      PortRange: { From: !Ref DbPort, To: !Ref DbPort }
+  # 回應封包：目的 port 是 client 端的 ephemeral port
+  DataNaclOutA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNacl
+      RuleNumber: 100
+      Egress: true
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-a-cidr' }
+      PortRange: { From: 1024, To: 65535 }
+  DataNaclOutB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNacl
+      RuleNumber: 110
+      Egress: true
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-b-cidr' }
+      PortRange: { From: 1024, To: 65535 }
+  DataNaclAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref DataSubnetA, NetworkAclId: !Ref DataNacl }
+  DataNaclAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref DataSubnetB, NetworkAclId: !Ref DataNacl }
+
+  # ---------------- Security group（stateful） ----------------
+  # 來源用 CIDR 而非 security group：跨 TGW 引用 SG 在 ap-east-2 是否可用待查證
+  RdsSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS PostgreSQL - only reachable from the App VPC private-app subnets
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref DbPort
+          ToPort: !Ref DbPort
+          CidrIp: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-a-cidr' }
+          Description: from EKS pods in AZ a
+        - IpProtocol: tcp
+          FromPort: !Ref DbPort
+          ToPort: !Ref DbPort
+          CidrIp: !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-b-cidr' }
+          Description: from EKS pods in AZ b
+      SecurityGroupEgress:
+        - { IpProtocol: '-1', CidrIp: 127.0.0.1/32, Description: deny all egress }
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-rds-sg' }]
+
+  # ---------------- VPC Flow Logs ----------------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/data-vpc/flow-logs'
+      RetentionInDays: !Ref LogRetentionDays
+  FlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: !Ref FlowLogTrafficType
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !ImportValue { 'Fn::Sub': '${ProjectName}-flowlogs-role-arn' }
+
+Outputs:
+  VpcId: { Value: !Ref Vpc, Export: { Name: !Sub '${ProjectName}-data-vpc-id' } }
+  VpcCidr: { Value: !Ref VpcCidr, Export: { Name: !Sub '${ProjectName}-data-vpc-cidr' } }
+  DataSubnetIds:
+    Value: !Join [',', [!Ref DataSubnetA, !Ref DataSubnetB]]
+    Export: { Name: !Sub '${ProjectName}-data-private-subnets' }
+  TgwSubnetIds:
+    Value: !Join [',', [!Ref TgwSubnetA, !Ref TgwSubnetB]]
+    Export: { Name: !Sub '${ProjectName}-data-tgw-subnets' }
+  DataRouteTable: { Value: !Ref DataRt, Export: { Name: !Sub '${ProjectName}-data-private-rt' } }
+  RdsSgId: { Value: !Ref RdsSg, Export: { Name: !Sub '${ProjectName}-rds-sg' } }

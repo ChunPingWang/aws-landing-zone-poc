@@ -52,6 +52,7 @@ GLYPHS = {
     "flowlog": '<circle cx="4.5" cy="6" r="1.2"/><circle cx="4.5" cy="12" r="1.2"/><circle cx="4.5" cy="18" r="1.2"/>'
                '<path d="M9 6h12M9 12h12M9 18h12"/>',
     "leasedline": '<circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 12h9"/>',
+    "registry": '<path d="M12 2.5l8 4.5v10l-8 4.5-8-4.5V7z"/><path d="M4 7l8 4.5 8-4.5M12 11.5v10"/>',
     "datacenter": '<path d="M4.5 21V5.5L12 2.5l7.5 3V21z"/><path d="M9 9h2M13 9h2M9 13h2M13 13h2M10 21v-4h4v4"/>',
 }
 
@@ -86,6 +87,7 @@ CONCEPT = {
         "xray": ["請求追蹤", "一筆交易經過哪些服務"],
         "flow": ["網路流量紀錄", "哪些連線被放行或拒絕"],
         "dx": ["專線"],
+        "ecr": ["映像檔倉庫", "存放打包好的程式"],
     },
     "no_egress": "✕ 沒有任何對外通道",
 }
@@ -118,6 +120,7 @@ AWS = {
         "xray": ["AWS X-Ray"],
         "flow": ["VPC Flow Logs"],
         "dx": ["AWS Direct Connect"],
+        "ecr": ["Amazon ECR"],
     },
     "no_egress": "✕ 沒有 Internet Gateway、沒有 NAT",
 }
@@ -139,6 +142,7 @@ AWS_ICONS = {
     "xray": "Arch_AWS-X-Ray_48.svg",
     "flow": "Res_Amazon-VPC_Flow-Logs_48.svg",
     "dx": "Arch_AWS-Direct-Connect_48.svg",
+    "ecr": "Arch_Amazon-Elastic-Container-Registry_48.svg",
     # 群組外框左上角的圖示
     "cloud": "AWS-Cloud-logo_32.svg",
     "region": "Region_32.svg",
@@ -166,6 +170,7 @@ NODES = {
     "xray": (1080, 895, 11, "trace", 56),
     "flow": (1380, 895, 12, "flowlog", 56),
     "dx": (1200, 205, 13, "leasedline", 40),
+    "ecr": (330, 680, 14, "registry", 56),
 }
 # 微服務：兩張圖完全相同（它們不是雲端產品）
 SERVICES = {
@@ -202,6 +207,7 @@ EDGES = [
     ([(90, 492), (90, 340), (302, 340)], True),              # 使用者 → 身分驗證（登入）
     ([(768, 680), (633, 680)], True),                        # 內部區 → 出口閘道
     ([(577, 680), (505, 680), (505, 540), (478, 540)], True),  # 出口閘道 → 網際網路閘道
+    ([(422, 540), (400, 540), (400, 680), (358, 680)], True),  # 網際網路閘道 → 映像檔倉庫（拉取映像檔）
     ([(1200, 155), (1200, 185)], True),                      # 地端 → 專線
     ([(1200, 225), (1200, 492)], True),                      # 專線 → 交換中心
     ([(780, 785), (780, 815)], True),                        # 紀錄 → 監控

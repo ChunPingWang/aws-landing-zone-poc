@@ -18,9 +18,19 @@ export REPO_ROOT
 export CFN_DIR="$REPO_ROOT/infra/cloudformation"
 
 # Stack 名稱（與 infra/cloudformation 下的檔名同編號）
+export STACK_BOOTSTRAP="$PROJECT-00-bootstrap-iam"
+export STACK_AUDIT="$PROJECT-05-audit"
 export STACK_NETWORK_APP="$PROJECT-10-network-app"
 export STACK_NETWORK_DATA="$PROJECT-11-network-data"
 export STACK_TGW="$PROJECT-12-transit-gateway"
+export STACK_DATA="$PROJECT-20-data"
+export STACK_IDENTITY="$PROJECT-30-identity"
+export STACK_REGISTRY="$PROJECT-40-registry"
+export STACK_EKS="$PROJECT-50-eks"
+export STACK_EDGE="$PROJECT-60-edge"
+export STACK_OBSERVABILITY="$PROJECT-70-observability"
+
+export EKS_CLUSTER="$PROJECT-eks"                 # 同時作為 kubeconfig 的 context 名稱
 
 C_RED='\033[0;31m'; C_GRN='\033[0;32m'; C_YLW='\033[1;33m'; C_BLU='\033[0;34m'; C_OFF='\033[0m'
 log()  { echo -e "${C_BLU}[$(date +%H:%M:%S)]${C_OFF} $*"; }
@@ -28,12 +38,24 @@ ok()   { echo -e "${C_GRN}[OK]${C_OFF} $*"; }
 warn() { echo -e "${C_YLW}[WARN]${C_OFF} $*"; }
 die()  { echo -e "${C_RED}[ERROR]${C_OFF} $*" >&2; exit 1; }
 
+# require_tools <指令...>：缺任何一個就停止
+require_tools() {
+  local c
+  for c in "$@"; do command -v "$c" >/dev/null || die "缺少必要工具：${c}"; done
+}
+
 # ---------------------------------------------------------------- CloudFormation helpers
 
 # stack_status <stack>：回傳 stack 狀態；不存在時回傳 NOT_FOUND
 stack_status() {
   aws cloudformation describe-stacks --stack-name "$1" \
     --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NOT_FOUND
+}
+
+# stack_output <stack> <OutputKey>
+stack_output() {
+  aws cloudformation describe-stacks --stack-name "$1" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
 
 # require_stack <stack> <提示>：確認前置 stack 已部署完成
@@ -58,8 +80,19 @@ show_outputs() {
     --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output table
 }
 
+# cfn_exec_role_arn：00-bootstrap-iam 建立的 CloudFormation execution role；尚未部署時回傳空字串
+cfn_exec_role_arn() {
+  local arn
+  arn="$(aws cloudformation list-exports \
+    --query "Exports[?Name=='${PROJECT}-cfn-exec-role-arn'].Value" --output text 2>/dev/null || true)"
+  [[ "$arn" == None ]] && arn=""
+  echo "$arn"
+}
+
 # cfn_deploy <stack> <template-file> [Key=Value ...]
 # 可重複執行：stack 不存在就建立，已存在就更新，沒有變更則直接結束。
+# 若 00-bootstrap-iam 已部署，一律透過它的 execution role 建立資源。
+# 設定 CFN_NO_ROLE=1 可強制以呼叫者自己的權限部署（只有 00 本身需要）。
 cfn_deploy() {
   local stack="$1" tpl="$2"; shift 2
   local status; status="$(stack_status "$stack")"
@@ -69,11 +102,20 @@ cfn_deploy() {
     aws cloudformation delete-stack --stack-name "$stack"
     aws cloudformation wait stack-delete-complete --stack-name "$stack"
   fi
-  log "部署 stack ${stack}（${tpl##*/}）到 ${AWS_REGION}"
+  local role="" role_args=()
+  [[ "${CFN_NO_ROLE:-0}" == "1" ]] || role="$(cfn_exec_role_arn)"
+  if [[ -n "$role" ]]; then
+    role_args=(--role-arn "$role")
+    log "部署 stack ${stack}（${tpl##*/}）到 ${AWS_REGION}，透過 ${role##*/}"
+  else
+    log "部署 stack ${stack}（${tpl##*/}）到 ${AWS_REGION}，使用呼叫者自己的權限"
+  fi
   local params=(ProjectName="$PROJECT" "$@")
+  # ${arr[@]+...}：bash 3.2 在 set -u 下展開空陣列會報錯
   aws cloudformation deploy \
     --stack-name "$stack" \
     --template-file "$tpl" \
+    ${role_args[@]+"${role_args[@]}"} \
     --capabilities CAPABILITY_NAMED_IAM \
     --no-fail-on-empty-changeset \
     --tags Project="$PROJECT" ManagedBy=CloudFormation \
@@ -120,4 +162,36 @@ confirm_destroy() {
   if [[ "$flag" == "--yes" || "${ASSUME_YES:-0}" == "1" ]]; then return 0; fi
   read -r -p "       輸入專案名稱「${PROJECT}」以確認：" answer
   [[ "$answer" == "$PROJECT" ]] || die "已取消"
+}
+
+# ---------------------------------------------------------------- EKS helpers
+
+# use_cluster：把 cluster 寫入 kubeconfig（context 名稱 = cluster 名稱）。
+# 之後的 kubectl / helm 一律明確指定這個 context，避免誤操作到其他 cluster。
+use_cluster() {
+  aws eks update-kubeconfig --name "$EKS_CLUSTER" --alias "$EKS_CLUSTER" >/dev/null
+}
+
+# remove_ingresses：刪除 cluster 內所有 Ingress，並等待它們建立的 ALB 消失。
+# ALB 是 AWS Load Balancer Controller 建立的，不在任何 CloudFormation stack 內；
+# 不先移除的話，WAF web ACL（仍關聯在 ALB 上）與 App VPC 都刪不掉。
+remove_ingresses() {
+  local vpc_id count i
+  if [[ "$(stack_status "$STACK_EKS")" != NOT_FOUND ]] && command -v kubectl >/dev/null \
+     && use_cluster 2>/dev/null && kubectl --context "$EKS_CLUSTER" get namespace >/dev/null 2>&1; then
+    log "刪除 cluster 內所有 Ingress"
+    kubectl --context "$EKS_CLUSTER" delete ingress --all --all-namespaces --wait --timeout=300s
+  else
+    warn "無法連到 cluster ${EKS_CLUSTER}，略過刪除 Ingress，直接檢查是否有殘留的 load balancer"
+  fi
+  [[ "$(stack_status "$STACK_NETWORK_APP")" == NOT_FOUND ]] && return 0
+  vpc_id="$(stack_output "$STACK_NETWORK_APP" VpcId)"
+  for i in $(seq 1 30); do
+    count="$(aws elbv2 describe-load-balancers \
+      --query "length(LoadBalancers[?VpcId=='${vpc_id}'])" --output text)"
+    [[ "$count" == "0" ]] && { ok "App VPC 內沒有 load balancer"; return 0; }
+    log "等待 ${count} 個 load balancer 刪除（${i}/30）"
+    sleep 10
+  done
+  die "App VPC（${vpc_id}）內仍有 load balancer，請到 Console 的 EC2 → Load Balancers 手動刪除後再重跑"
 }

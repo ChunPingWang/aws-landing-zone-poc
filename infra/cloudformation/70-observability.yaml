@@ -1,0 +1,253 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 70 - Observability. Ties the logs and metrics of the other stacks together:
+  CloudWatch Observability EKS add-on (Container Insights, container logs, traces to X-Ray),
+  metric filters that count rejected network flows, alarms to an SNS topic,
+  saved Logs Insights queries and one dashboard.
+  Requires stacks 05, 10, 11, 12, 20, 50 and 60.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  EnableCloudWatchAddon:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Set to false if the amazon-cloudwatch-observability add-on is not offered in the region
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (must confirm the subscription e-mail)
+  WafBlockedThreshold:
+    Type: Number
+    Default: 50
+    Description: Alarm when WAF blocks more than this many requests in 5 minutes
+
+Conditions:
+  AddonEnabled: !Equals [!Ref EnableCloudWatchAddon, 'true']
+  HasEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------- 微服務層：Container Insights、container logs、traces ----------------
+  # add-on 內含 CloudWatch agent 與 Fluent Bit：
+  #   pod / node 指標 -> Container Insights
+  #   container stdout -> CloudWatch Logs（/aws/containerinsights/<cluster>/application）
+  #   OTLP / X-Ray traces -> AWS X-Ray
+  CloudWatchAgentRole:
+    Type: AWS::IAM::Role
+    Condition: AddonEnabled
+    Properties:
+      RoleName: !Sub '${ProjectName}-cloudwatch-agent'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSXrayWriteOnlyAccess'
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [{
+              "Effect": "Allow",
+              "Principal": { "Federated": "${OidcProviderArn}" },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": { "StringEquals": {
+                "${Issuer}:aud": "sts.amazonaws.com",
+                "${Issuer}:sub": "system:serviceaccount:amazon-cloudwatch:cloudwatch-agent"
+              } }
+            }]
+          }
+        - OidcProviderArn: !ImportValue { 'Fn::Sub': '${ProjectName}-eks-oidc-provider-arn' }
+          Issuer: !ImportValue { 'Fn::Sub': '${ProjectName}-eks-oidc-issuer' }
+  CloudWatchAddon:
+    Type: AWS::EKS::Addon
+    Condition: AddonEnabled
+    Properties:
+      ClusterName: !ImportValue { 'Fn::Sub': '${ProjectName}-eks-cluster-name' }
+      AddonName: amazon-cloudwatch-observability
+      ResolveConflicts: OVERWRITE
+      ServiceAccountRoleArn: !GetAtt CloudWatchAgentRole.Arn
+
+  # ---------------- 告警通知 ----------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-alarms'
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------- 把 VPC Flow Logs 的 REJECT 紀錄變成指標 ----------------
+  # Flow log 預設格式有 14 個以空白分隔的欄位，第 13 欄是 ACCEPT / REJECT
+  AppVpcRejectFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/app-vpc/flow-logs'
+      FilterPattern: '[version, account, eni, source, destination, srcport, destport, protocol, packets, bytes, windowstart, windowend, action="REJECT", flowlogstatus]'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/Network'
+          MetricName: AppVpcRejectedFlows
+          MetricValue: '1'
+          DefaultValue: 0
+  DataVpcRejectFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/data-vpc/flow-logs'
+      FilterPattern: '[version, account, eni, source, destination, srcport, destport, protocol, packets, bytes, windowstart, windowend, action="REJECT", flowlogstatus]'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/Network'
+          MetricName: DataVpcRejectedFlows
+          MetricValue: '1'
+          DefaultValue: 0
+
+  # ---------------- Alarms ----------------
+  WafBlockedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-waf-blocked-requests'
+      AlarmDescription: WAF is blocking an unusual number of requests
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - { Name: WebACL, Value: !ImportValue { 'Fn::Sub': '${ProjectName}-web-acl-name' } }
+        - { Name: Region, Value: !Ref 'AWS::Region' }
+        - { Name: Rule, Value: ALL }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref WafBlockedThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  # Data VPC 只應該出現被放行的 5432 連線；只要有被拒絕的流量就值得看一下
+  DataVpcRejectAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-data-vpc-rejected-flows'
+      AlarmDescription: Something tried to reach the Data VPC on a path that is not allowed
+      Namespace: !Sub '${ProjectName}/Network'
+      MetricName: DataVpcRejectedFlows
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-db-cpu-high'
+      AlarmDescription: RDS CPU above 80 percent for 10 minutes
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !ImportValue { 'Fn::Sub': '${ProjectName}-db-instance-id' } }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  # ---------------- 預存的 Logs Insights 查詢（驗證腳本與展示時使用） ----------------
+  QuerySecurityGroupChanges:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/01-who-changed-security-groups'
+      LogGroupNames: [!ImportValue { 'Fn::Sub': '${ProjectName}-trail-log-group' }]
+      QueryString: |
+        fields @timestamp, eventName, userIdentity.arn, sourceIPAddress, requestParameters.groupId
+        | filter eventSource = "ec2.amazonaws.com" and eventName like /SecurityGroup/
+        | sort @timestamp desc
+        | limit 50
+  QueryRejectedFlows:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/02-rejected-network-flows'
+      LogGroupNames:
+        - !Sub '/${ProjectName}/app-vpc/flow-logs'
+        - !Sub '/${ProjectName}/data-vpc/flow-logs'
+      QueryString: |
+        fields @timestamp, @log, srcAddr, dstAddr, dstPort, protocol, action
+        | filter action = "REJECT"
+        | sort @timestamp desc
+        | limit 100
+  QueryWafBlocked:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/03-waf-blocked-requests'
+      LogGroupNames: [!ImportValue { 'Fn::Sub': '${ProjectName}-waf-log-group' }]
+      QueryString: |
+        fields @timestamp, action, terminatingRuleId, httpRequest.clientIp, httpRequest.httpMethod, httpRequest.uri
+        | filter action = "BLOCK"
+        | sort @timestamp desc
+        | limit 100
+
+  # ---------------- Dashboard ----------------
+  # Saga 的業務指標（成功數、補償數、各步驟延遲）等微服務完成後再加入
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-landing-zone'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## North-south: what reaches the entry point" } },
+              { "type": "metric", "x": 0, "y": 1, "width": 12, "height": 6,
+                "properties": {
+                  "title": "WAF - allowed vs blocked requests", "region": "${AWS::Region}", "stat": "Sum", "period": 60, "view": "timeSeries",
+                  "metrics": [
+                    [ "AWS/WAFV2", "AllowedRequests", "WebACL", "${WebAclName}", "Region", "${AWS::Region}", "Rule", "ALL" ],
+                    [ ".", "BlockedRequests", ".", ".", ".", ".", ".", "." ]
+                  ] } },
+              { "type": "log", "x": 12, "y": 1, "width": 12, "height": 6,
+                "properties": {
+                  "title": "WAF - latest blocked requests", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${WafLogGroup}' | fields @timestamp, terminatingRuleId, httpRequest.clientIp, httpRequest.uri | filter action = \"BLOCK\" | sort @timestamp desc | limit 20" } },
+              { "type": "text", "x": 0, "y": 7, "width": 24, "height": 1,
+                "properties": { "markdown": "## East-west: traffic between the networks" } },
+              { "type": "metric", "x": 0, "y": 8, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Rejected network flows", "region": "${AWS::Region}", "stat": "Sum", "period": 60, "view": "timeSeries",
+                  "metrics": [
+                    [ "${ProjectName}/Network", "AppVpcRejectedFlows" ],
+                    [ ".", "DataVpcRejectedFlows" ]
+                  ] } },
+              { "type": "metric", "x": 8, "y": 8, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Transit Gateway - bytes in / out", "region": "${AWS::Region}", "stat": "Sum", "period": 60, "view": "timeSeries",
+                  "metrics": [
+                    [ "AWS/TransitGateway", "BytesIn", "TransitGateway", "${TgwId}" ],
+                    [ ".", "BytesOut", ".", "." ]
+                  ] } },
+              { "type": "metric", "x": 16, "y": 8, "width": 8, "height": 6,
+                "properties": {
+                  "title": "RDS - CPU and connections", "region": "${AWS::Region}", "stat": "Average", "period": 60, "view": "timeSeries",
+                  "metrics": [
+                    [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbInstanceId}" ],
+                    [ ".", "DatabaseConnections", ".", ".", { "yAxis": "right" } ]
+                  ] } },
+              { "type": "text", "x": 0, "y": 14, "width": 24, "height": 1,
+                "properties": { "markdown": "## Audit: who changed what" } },
+              { "type": "log", "x": 0, "y": 15, "width": 24, "height": 6,
+                "properties": {
+                  "title": "CloudTrail - security group and Transit Gateway route changes", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${TrailLogGroup}' | fields @timestamp, eventName, userIdentity.arn, sourceIPAddress | filter eventSource = \"ec2.amazonaws.com\" and (eventName like /SecurityGroup/ or eventName like /TransitGatewayRoute/) | sort @timestamp desc | limit 20" } }
+            ]
+          }
+        - WebAclName: !ImportValue { 'Fn::Sub': '${ProjectName}-web-acl-name' }
+          WafLogGroup: !ImportValue { 'Fn::Sub': '${ProjectName}-waf-log-group' }
+          TrailLogGroup: !ImportValue { 'Fn::Sub': '${ProjectName}-trail-log-group' }
+          TgwId: !ImportValue { 'Fn::Sub': '${ProjectName}-tgw-id' }
+          DbInstanceId: !ImportValue { 'Fn::Sub': '${ProjectName}-db-instance-id' }
+
+Outputs:
+  AlarmTopicArn: { Value: !Ref AlarmTopic, Export: { Name: !Sub '${ProjectName}-alarm-topic-arn' } }
+  DashboardName: { Value: !Ref Dashboard }
+  ContainerInsightsEnabled: { Value: !Ref EnableCloudWatchAddon }

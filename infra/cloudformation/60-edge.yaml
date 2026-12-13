@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 60 - Edge. AWS WAF web ACL (REGIONAL) with a per-IP rate limit and AWS managed
+  rule groups, logging to CloudWatch Logs. The web ACL is attached to the public ALB through the
+  Ingress annotation alb.ingress.kubernetes.io/wafv2-acl-arn, not by this stack, because the ALB
+  is created by the AWS Load Balancer Controller.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  RateLimit:
+    Type: Number
+    Default: 300
+    MinValue: 10
+    Description: Requests allowed per source IP in a 5-minute window before blocking
+  LogRetentionDays: { Type: Number, Default: 14 }
+
+Resources:
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${ProjectName}-web-acl'
+      Description: lz-poc - protects the public ALB
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-web-acl'
+      Rules:
+        # 自訂規則：同一來源 IP 在 5 分鐘內超過上限就阻擋
+        - Name: rate-limit-per-ip
+          Priority: 0
+          Action: { Block: {} }
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref RateLimit
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: rate-limit-per-ip
+        # AWS managed rule groups：OverrideAction None 表示照規則群組自己的動作（阻擋）執行
+        - Name: aws-common
+          Priority: 10
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesCommonRuleSet }
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: aws-common
+        - Name: aws-sqli
+          Priority: 20
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet }
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: aws-sqli
+        - Name: aws-known-bad-inputs
+          Priority: 30
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet }
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: aws-known-bad-inputs
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+  # ---------------- WAF logs -> CloudWatch Logs ----------------
+  # WAF 規定 log group 名稱必須以 aws-waf-logs- 開頭
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub 'aws-waf-logs-${ProjectName}'
+      RetentionInDays: !Ref LogRetentionDays
+  # 允許 AWS 的 log delivery 服務寫入上面的 log group
+  WafLogResourcePolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-waf-log-delivery'
+      PolicyDocument: !Sub >-
+        {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+        "Principal":{"Service":"delivery.logs.amazonaws.com"},
+        "Action":["logs:CreateLogStream","logs:PutLogEvents"],
+        "Resource":"arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws-waf-logs-${ProjectName}:*",
+        "Condition":{"StringEquals":{"aws:SourceAccount":"${AWS::AccountId}"},
+        "ArnLike":{"aws:SourceArn":"arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*"}}}]}
+  WafLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    DependsOn: [WafLogGroup, WafLogResourcePolicy]
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      # 這裡要的是不含結尾 :* 的 log group ARN，所以自行組出來
+      LogDestinationConfigs:
+        - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws-waf-logs-${ProjectName}'
+
+Outputs:
+  WebAclArn: { Value: !GetAtt WebAcl.Arn, Export: { Name: !Sub '${ProjectName}-web-acl-arn' } }
+  WebAclName: { Value: !Sub '${ProjectName}-web-acl', Export: { Name: !Sub '${ProjectName}-web-acl-name' } }
+  WafLogGroupName: { Value: !Ref WafLogGroup, Export: { Name: !Sub '${ProjectName}-waf-log-group' } }

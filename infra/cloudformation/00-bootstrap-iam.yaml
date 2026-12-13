@@ -1,0 +1,33 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 00 - Bootstrap IAM. Creates the CloudFormation execution role that every other
+  stack is deployed through, so the person running the scripts only needs permission to call
+  CloudFormation and pass this role. This stack itself is deployed with the caller's credentials.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+
+Resources:
+  # PoC 簡化：直接掛 AdministratorAccess。
+  # 正式環境應改為只允許本專案會用到的服務，並搭配 permissions boundary
+  # （可參考 rbac-poc-on-aws-tutorial 的 00-bootstrap-iam.yaml）。
+  CfnExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-cfn-exec-role'
+      Description: Assumed by CloudFormation to create and delete the lz-poc stacks
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' } }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess'
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+Outputs:
+  CfnExecutionRoleArn:
+    Value: !GetAtt CfnExecutionRole.Arn
+    Export: { Name: !Sub '${ProjectName}-cfn-exec-role-arn' }

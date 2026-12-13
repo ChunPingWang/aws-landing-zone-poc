@@ -1,0 +1,478 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 50 - EKS. Cluster and managed node group in the App VPC private-app subnets.
+  API endpoint is public but restricted to one source CIDR; nodes use the private endpoint.
+  Control plane logs go to CloudWatch Logs. VPC CNI runs with NetworkPolicy enabled.
+  Also creates the IAM OIDC provider and the IAM role for the AWS Load Balancer Controller
+  (the controller itself is installed with Helm by the deploy script).
+  Requires stack 10-network-app.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  KubernetesVersion:
+    Type: String
+    Default: ''
+    Description: Leave empty to use the EKS default version
+  ApiAccessCidr:
+    Type: String
+    Description: Source CIDR allowed to reach the public Kubernetes API endpoint (for example 203.0.113.10/32)
+  AdminPrincipalArn:
+    Type: String
+    Description: IAM role or user ARN that gets cluster-admin access (the person running kubectl)
+  NodeInstanceType: { Type: String, Default: t3.medium }
+  NodeAmiType:
+    Type: String
+    Default: AL2023_x86_64_STANDARD
+    Description: Use AL2023_ARM_64_STANDARD together with a Graviton instance type
+  NodeDesiredSize: { Type: Number, Default: 2 }
+  NodeMinSize: { Type: Number, Default: 2 }
+  NodeMaxSize: { Type: Number, Default: 3 }
+  LogRetentionDays: { Type: Number, Default: 14 }
+
+Conditions:
+  HasVersion: !Not [!Equals [!Ref KubernetesVersion, '']]
+
+Resources:
+  # ---------------- Control plane ----------------
+  # 先建好 log group 並設定保留天數；否則 EKS 會自己建一個永久保留、拆除後還留著的 log group
+  ClusterLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/eks/${ProjectName}-eks/cluster'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-eks-cluster-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: eks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy'
+
+  Cluster:
+    Type: AWS::EKS::Cluster
+    DependsOn: ClusterLogGroup
+    Properties:
+      Name: !Sub '${ProjectName}-eks'
+      Version: !If [HasVersion, !Ref KubernetesVersion, !Ref 'AWS::NoValue']
+      RoleArn: !GetAtt ClusterRole.Arn
+      # 存取權限全部用 EKS access entry 管理，不使用 aws-auth ConfigMap。
+      # 建立 cluster 的身分是 CloudFormation 的 execution role，不是操作者本人，
+      # 所以關閉「建立者自動成為管理員」，改由下面的 AdminAccessEntry 明確授權。
+      AccessConfig:
+        AuthenticationMode: API
+        BootstrapClusterCreatorAdminPermissions: false
+      ResourcesVpcConfig:
+        SubnetIds: !Split [',', !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-subnets' }]
+        EndpointPrivateAccess: true
+        EndpointPublicAccess: true
+        PublicAccessCidrs: [!Ref ApiAccessCidr]
+      Logging:
+        ClusterLogging:
+          EnabledTypes:
+            - { Type: api }
+            - { Type: audit }
+            - { Type: authenticator }
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+  AdminAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !Ref AdminPrincipalArn
+      Type: STANDARD
+      AccessPolicies:
+        - PolicyArn: !Sub 'arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'
+          AccessScope: { Type: cluster }
+
+  # ---------------- IAM roles for service accounts (IRSA) ----------------
+  # 讓 pod 以 Kubernetes service account 換取 IAM role，不必把權限加在 node 上
+  OidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: !GetAtt Cluster.OpenIdConnectIssuerUrl
+      ClientIdList: [sts.amazonaws.com]
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+  # AWS Load Balancer Controller 的權限：內容為官方提供的 IAM policy，未修改。
+  # 來源：https://github.com/kubernetes-sigs/aws-load-balancer-controller/blob/main/docs/install/iam_policy.json
+  LbcPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-aws-load-balancer-controller'
+      PolicyDocument:
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "iam:CreateServiceLinkedRole"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "iam:AWSServiceName": "elasticloadbalancing.amazonaws.com"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:DescribeAccountAttributes",
+                "ec2:DescribeAddresses",
+                "ec2:DescribeAvailabilityZones",
+                "ec2:DescribeInternetGateways",
+                "ec2:DescribeVpcs",
+                "ec2:DescribeVpcPeeringConnections",
+                "ec2:DescribeSubnets",
+                "ec2:DescribeSecurityGroups",
+                "ec2:DescribeInstances",
+                "ec2:DescribeNetworkInterfaces",
+                "ec2:DescribeTags",
+                "ec2:GetCoipPoolUsage",
+                "ec2:DescribeCoipPools",
+                "ec2:GetSecurityGroupsForVpc",
+                "ec2:ValidateSecurityGroupQuotasForInterface",
+                "ec2:DescribeIpamPools",
+                "ec2:DescribeRouteTables",
+                "elasticloadbalancing:DescribeLoadBalancers",
+                "elasticloadbalancing:DescribeLoadBalancerAttributes",
+                "elasticloadbalancing:DescribeListeners",
+                "elasticloadbalancing:DescribeListenerCertificates",
+                "elasticloadbalancing:DescribeSSLPolicies",
+                "elasticloadbalancing:DescribeRules",
+                "elasticloadbalancing:DescribeTargetGroups",
+                "elasticloadbalancing:DescribeTargetGroupAttributes",
+                "elasticloadbalancing:DescribeTargetHealth",
+                "elasticloadbalancing:DescribeTags",
+                "elasticloadbalancing:DescribeTrustStores",
+                "elasticloadbalancing:DescribeListenerAttributes",
+                "elasticloadbalancing:DescribeCapacityReservation"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "cognito-idp:DescribeUserPoolClient",
+                "acm:ListCertificates",
+                "acm:DescribeCertificate",
+                "iam:ListServerCertificates",
+                "iam:GetServerCertificate",
+                "waf-regional:GetWebACL",
+                "waf-regional:GetWebACLForResource",
+                "waf-regional:AssociateWebACL",
+                "waf-regional:DisassociateWebACL",
+                "wafv2:GetWebACL",
+                "wafv2:GetWebACLForResource",
+                "wafv2:AssociateWebACL",
+                "wafv2:DisassociateWebACL",
+                "shield:GetSubscriptionState",
+                "shield:DescribeProtection",
+                "shield:CreateProtection",
+                "shield:DeleteProtection"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:AuthorizeSecurityGroupIngress",
+                "ec2:RevokeSecurityGroupIngress"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:CreateSecurityGroup"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:CreateTags"
+              ],
+              "Resource": "arn:aws:ec2:*:*:security-group/*",
+              "Condition": {
+                "StringEquals": {
+                  "ec2:CreateAction": "CreateSecurityGroup"
+                },
+                "Null": {
+                  "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:CreateTags",
+                "ec2:DeleteTags"
+              ],
+              "Resource": "arn:aws:ec2:*:*:security-group/*",
+              "Condition": {
+                "Null": {
+                  "aws:RequestTag/elbv2.k8s.aws/cluster": "true",
+                  "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:AuthorizeSecurityGroupIngress",
+                "ec2:RevokeSecurityGroupIngress",
+                "ec2:DeleteSecurityGroup"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "Null": {
+                  "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:CreateLoadBalancer",
+                "elasticloadbalancing:CreateTargetGroup"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "Null": {
+                  "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:CreateListener",
+                "elasticloadbalancing:DeleteListener",
+                "elasticloadbalancing:CreateRule",
+                "elasticloadbalancing:DeleteRule"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:AddTags",
+                "elasticloadbalancing:RemoveTags"
+              ],
+              "Resource": [
+                "arn:aws:elasticloadbalancing:*:*:targetgroup/*/*",
+                "arn:aws:elasticloadbalancing:*:*:loadbalancer/net/*/*",
+                "arn:aws:elasticloadbalancing:*:*:loadbalancer/app/*/*"
+              ],
+              "Condition": {
+                "Null": {
+                  "aws:RequestTag/elbv2.k8s.aws/cluster": "true",
+                  "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:AddTags",
+                "elasticloadbalancing:RemoveTags"
+              ],
+              "Resource": [
+                "arn:aws:elasticloadbalancing:*:*:listener/net/*/*/*",
+                "arn:aws:elasticloadbalancing:*:*:listener/app/*/*/*",
+                "arn:aws:elasticloadbalancing:*:*:listener-rule/net/*/*/*",
+                "arn:aws:elasticloadbalancing:*:*:listener-rule/app/*/*/*"
+              ]
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:ModifyLoadBalancerAttributes",
+                "elasticloadbalancing:SetIpAddressType",
+                "elasticloadbalancing:SetSecurityGroups",
+                "elasticloadbalancing:SetSubnets",
+                "elasticloadbalancing:DeleteLoadBalancer",
+                "elasticloadbalancing:ModifyTargetGroup",
+                "elasticloadbalancing:ModifyTargetGroupAttributes",
+                "elasticloadbalancing:DeleteTargetGroup",
+                "elasticloadbalancing:ModifyListenerAttributes",
+                "elasticloadbalancing:ModifyCapacityReservation",
+                "elasticloadbalancing:ModifyIpPools"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "Null": {
+                  "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:AddTags"
+              ],
+              "Resource": [
+                "arn:aws:elasticloadbalancing:*:*:targetgroup/*/*",
+                "arn:aws:elasticloadbalancing:*:*:loadbalancer/net/*/*",
+                "arn:aws:elasticloadbalancing:*:*:loadbalancer/app/*/*"
+              ],
+              "Condition": {
+                "StringEquals": {
+                  "elasticloadbalancing:CreateAction": [
+                    "CreateTargetGroup",
+                    "CreateLoadBalancer"
+                  ]
+                },
+                "Null": {
+                  "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:RegisterTargets",
+                "elasticloadbalancing:DeregisterTargets"
+              ],
+              "Resource": "arn:aws:elasticloadbalancing:*:*:targetgroup/*/*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "elasticloadbalancing:SetWebAcl",
+                "elasticloadbalancing:ModifyListener",
+                "elasticloadbalancing:AddListenerCertificates",
+                "elasticloadbalancing:RemoveListenerCertificates",
+                "elasticloadbalancing:ModifyRule",
+                "elasticloadbalancing:SetRulePriorities"
+              ],
+              "Resource": "*"
+            }
+          ]
+        }
+
+  # trust policy 的 condition key 含有 OIDC issuer，無法用 YAML 的 key 表示，所以整份以 JSON 字串組出
+  LbcRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-aws-load-balancer-controller'
+      ManagedPolicyArns: [!Ref LbcPolicy]
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [{
+              "Effect": "Allow",
+              "Principal": { "Federated": "${OidcProvider}" },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": { "StringEquals": {
+                "${Issuer}:aud": "sts.amazonaws.com",
+                "${Issuer}:sub": "system:serviceaccount:kube-system:aws-load-balancer-controller"
+              } }
+            }]
+          }
+        - Issuer: !Select [1, !Split ['//', !GetAtt Cluster.OpenIdConnectIssuerUrl]]
+
+  # ---------------- Nodes ----------------
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-eks-node-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'   # 用 Session Manager 連 node，不開 SSH
+
+  # 用 launch template 的目的：在 node 上多掛一個 node-sg（只允許 ALB 連到應用程式的 port）。
+  # 一旦自行指定 security group，EKS 就不會自動加上 cluster security group，所以兩個都要列出。
+  NodeLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-eks-node'
+      LaunchTemplateData:
+        SecurityGroupIds:
+          - !GetAtt Cluster.ClusterSecurityGroupId
+          - !ImportValue { 'Fn::Sub': '${ProjectName}-node-sg' }
+        MetadataOptions:
+          HttpTokens: required            # 只允許 IMDSv2
+          HttpPutResponseHopLimit: 2      # Container Insights 的 agent 需要從 pod 讀取 instance metadata
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: !Sub '${ProjectName}-eks-node' }, { Key: Project, Value: !Ref ProjectName }]
+
+  # 建立 cluster 時 EKS 會先裝上自管版本的 vpc-cni、kube-proxy、coredns；
+  # 這裡改由 EKS add-on 接手管理（OVERWRITE），並開啟 NetworkPolicy。
+  VpcCniAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: vpc-cni
+      ResolveConflicts: OVERWRITE
+      ConfigurationValues: '{"enableNetworkPolicy":"true"}'
+  KubeProxyAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: kube-proxy
+      ResolveConflicts: OVERWRITE
+
+  NodeGroup:
+    Type: AWS::EKS::Nodegroup
+    DependsOn: [VpcCniAddon, KubeProxyAddon]
+    Properties:
+      ClusterName: !Ref Cluster
+      NodegroupName: !Sub '${ProjectName}-ng'
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets: !Split [',', !ImportValue { 'Fn::Sub': '${ProjectName}-app-private-subnets' }]
+      CapacityType: ON_DEMAND
+      InstanceTypes: [!Ref NodeInstanceType]
+      AmiType: !Ref NodeAmiType
+      ScalingConfig:
+        DesiredSize: !Ref NodeDesiredSize
+        MinSize: !Ref NodeMinSize
+        MaxSize: !Ref NodeMaxSize
+      UpdateConfig: { MaxUnavailable: 1 }
+      LaunchTemplate:
+        Id: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      Tags:
+        Project: !Ref ProjectName
+
+  # coredns 是一般的 Deployment，要有 node 才能進入 ACTIVE，所以排在 node group 之後
+  CoreDnsAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: NodeGroup
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: coredns
+      ResolveConflicts: OVERWRITE
+
+Outputs:
+  ClusterName: { Value: !Ref Cluster, Export: { Name: !Sub '${ProjectName}-eks-cluster-name' } }
+  ClusterSecurityGroupId:
+    Value: !GetAtt Cluster.ClusterSecurityGroupId
+    Export: { Name: !Sub '${ProjectName}-eks-cluster-sg' }
+  OidcProviderArn: { Value: !Ref OidcProvider, Export: { Name: !Sub '${ProjectName}-eks-oidc-provider-arn' } }
+  OidcIssuer:
+    Description: OIDC issuer without the https:// prefix - used in IRSA trust policies
+    Value: !Select [1, !Split ['//', !GetAtt Cluster.OpenIdConnectIssuerUrl]]
+    Export: { Name: !Sub '${ProjectName}-eks-oidc-issuer' }
+  LbcRoleArn: { Value: !GetAtt LbcRole.Arn, Export: { Name: !Sub '${ProjectName}-lbc-role-arn' } }
+  NodeRoleArn: { Value: !GetAtt NodeRole.Arn, Export: { Name: !Sub '${ProjectName}-eks-node-role-arn' } }

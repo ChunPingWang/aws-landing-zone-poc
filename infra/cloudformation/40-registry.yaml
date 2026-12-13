@@ -1,0 +1,60 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 40 - Registry. One Amazon ECR repository per microservice.
+  Images are scanned on push; only the 10 most recent images are kept.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+
+Mappings:
+  Lifecycle:
+    Policy:
+      Text: >-
+        {"rules":[{"rulePriority":1,"description":"keep the 10 most recent images",
+        "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+        "action":{"type":"expire"}}]}
+
+Resources:
+  # EmptyOnDelete：拆除 stack 時連同 image 一起刪除（PoC 用）
+  FxExchangeRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectName}/fx-exchange-service'
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EmptyOnDelete: true
+      LifecyclePolicy: { LifecyclePolicyText: !FindInMap [Lifecycle, Policy, Text] }
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+  TwdAccountRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectName}/twd-account-service'
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EmptyOnDelete: true
+      LifecyclePolicy: { LifecyclePolicyText: !FindInMap [Lifecycle, Policy, Text] }
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+  FxPositionRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectName}/fx-position-service'
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EmptyOnDelete: true
+      LifecyclePolicy: { LifecyclePolicyText: !FindInMap [Lifecycle, Policy, Text] }
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+  FcyAccountRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${ProjectName}/fcy-account-service'
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EmptyOnDelete: true
+      LifecyclePolicy: { LifecyclePolicyText: !FindInMap [Lifecycle, Policy, Text] }
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+Outputs:
+  RegistryUri:
+    Description: Prefix shared by all repositories
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/${ProjectName}'
+    Export: { Name: !Sub '${ProjectName}-registry-uri' }
+  FxExchangeRepoUri: { Value: !GetAtt FxExchangeRepo.RepositoryUri }
+  TwdAccountRepoUri: { Value: !GetAtt TwdAccountRepo.RepositoryUri }
+  FxPositionRepoUri: { Value: !GetAtt FxPositionRepo.RepositoryUri }
+  FcyAccountRepoUri: { Value: !GetAtt FcyAccountRepo.RepositoryUri }

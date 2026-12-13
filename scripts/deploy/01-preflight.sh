@@ -43,7 +43,7 @@ check() {
 # ---------------- 0. 本機工具 ----------------
 log "檢查本機工具"
 for c in aws jq; do command -v "$c" >/dev/null || die "缺少必要工具：$c"; done
-for c in kubectl docker; do command -v "$c" >/dev/null || warn "尚未安裝 ${c}（部署 EKS 與 build image 時需要）"; done
+for c in kubectl helm docker; do command -v "$c" >/dev/null || warn "尚未安裝 ${c}（部署 EKS 與 build image 時需要）"; done
 ok "aws $(aws --version 2>&1 | cut -d' ' -f1 | cut -d/ -f2)"
 
 # ---------------- 1. 身分與 Region ----------------

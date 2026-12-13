@@ -1,0 +1,93 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 30 - Identity. Amazon Cognito user pool that issues the JWTs validated by
+  fx-exchange-service. Groups act as roles and appear in the cognito:groups claim of the token.
+  No self sign-up: users are created by the seed script.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${ProjectName}-users'
+      DeletionProtection: INACTIVE          # PoC：方便拆除。正式環境應為 ACTIVE
+      UsernameConfiguration: { CaseSensitive: false }
+      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true }
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: OPTIONAL            # PoC：不強制。正式環境應為 ON
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 3
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      UserPoolTags:
+        Project: !Ref ProjectName
+
+  # ---------------- Groups = 角色 ----------------
+  GroupCustomer:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: FX_CUSTOMER
+      Precedence: 1
+      Description: May submit FX exchange orders
+  GroupViewer:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: FX_VIEWER
+      Precedence: 2
+      Description: Read only - used to demonstrate 403 on order submission
+
+  # ---------------- App clients ----------------
+  # 給前端（瀏覽器、手機）用：SRP 登入，沒有 client secret
+  WebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${ProjectName}-web'
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 12
+      TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: hours }
+  # 只給驗證腳本用：AdminInitiateAuth 需要 IAM 權限，所以不會對外開放帳密登入
+  TestHarnessClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${ProjectName}-test-harness'
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_ADMIN_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      RefreshTokenValidity: 1
+      TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: hours }
+
+Outputs:
+  UserPoolId: { Value: !Ref UserPool, Export: { Name: !Sub '${ProjectName}-user-pool-id' } }
+  UserPoolArn: { Value: !GetAtt UserPool.Arn, Export: { Name: !Sub '${ProjectName}-user-pool-arn' } }
+  WebClientId: { Value: !Ref WebClient, Export: { Name: !Sub '${ProjectName}-web-client-id' } }
+  TestHarnessClientId: { Value: !Ref TestHarnessClient, Export: { Name: !Sub '${ProjectName}-test-client-id' } }
+  IssuerUri:
+    Description: Value for spring.security.oauth2.resourceserver.jwt.issuer-uri
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+    Export: { Name: !Sub '${ProjectName}-jwt-issuer-uri' }

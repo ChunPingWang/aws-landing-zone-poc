@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 20 - Data. Amazon RDS for PostgreSQL in the Data VPC (no internet path).
+  The master password is generated and kept by RDS in Secrets Manager; one extra secret per
+  microservice holds the credentials of that service's own database user.
+  Encrypted at rest, TLS enforced, PostgreSQL logs exported to CloudWatch Logs.
+  Requires stack 11-network-data.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  DbInstanceClass: { Type: String, Default: db.t4g.micro }
+  DbEngineMajorVersion:
+    Type: String
+    Default: '16'
+    Description: PostgreSQL major version; also selects the parameter group family
+  DbMasterUsername: { Type: String, Default: lzadmin }
+  MultiAz:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  LogRetentionDays: { Type: Number, Default: 14 }
+
+Resources:
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: lz-poc private-data subnets in the Data VPC
+      SubnetIds: !Split [',', !ImportValue { 'Fn::Sub': '${ProjectName}-data-private-subnets' }]
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+  DbParams:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: lz-poc postgres parameters - TLS enforced, connection logging
+      Family: !Sub 'postgres${DbEngineMajorVersion}'
+      Parameters:
+        rds.force_ssl: '1'
+        log_connections: '1'
+        log_disconnections: '1'
+
+  # 先建好 log group 並設定保留天數；否則 RDS 會自己建一個永久保留、拆除後還留著的 log group
+  DbLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/rds/instance/${ProjectName}-postgres/postgresql'
+      RetentionInDays: !Ref LogRetentionDays
+
+  Db:
+    Type: AWS::RDS::DBInstance
+    DependsOn: DbLogGroup
+    DeletionPolicy: Delete            # PoC：方便拆除。正式環境應為 Snapshot 或 Retain
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-postgres'
+      Engine: postgres
+      EngineVersion: !Ref DbEngineMajorVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      MasterUsername: !Ref DbMasterUsername
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBParameterGroupName: !Ref DbParams
+      VPCSecurityGroups: [!ImportValue { 'Fn::Sub': '${ProjectName}-rds-sg' }]
+      PubliclyAccessible: false
+      MultiAZ: !Ref MultiAz
+      BackupRetentionPeriod: 1
+      CopyTagsToSnapshot: true
+      DeletionProtection: false
+      AutoMinorVersionUpgrade: true
+      EnableCloudwatchLogsExports: [postgresql]
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+  # ---------------- 每個微服務各自的資料庫帳號 ----------------
+  # 這裡只產生帳號密碼；實際的 CREATE DATABASE / CREATE USER 要從 EKS 內執行
+  # （RDS 只接受 App VPC private-app subnet 的連線），由之後的 Kubernetes Job 負責。
+  # 不指定 secret 名稱：避免拆除後重建時撞到「等待刪除中」的同名 secret。
+  FxExchangeDbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub '${ProjectName} fx-exchange-service database credentials'
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fx_exchange","dbname":"fx_exchange"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags: [{ Key: Project, Value: !Ref ProjectName }, { Key: Service, Value: fx-exchange-service }]
+  TwdAccountDbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub '${ProjectName} twd-account-service database credentials'
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"twd_account","dbname":"twd_account"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags: [{ Key: Project, Value: !Ref ProjectName }, { Key: Service, Value: twd-account-service }]
+  FxPositionDbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub '${ProjectName} fx-position-service database credentials'
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fx_position","dbname":"fx_position"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags: [{ Key: Project, Value: !Ref ProjectName }, { Key: Service, Value: fx-position-service }]
+  FcyAccountDbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub '${ProjectName} fcy-account-service database credentials'
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fcy_account","dbname":"fcy_account"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags: [{ Key: Project, Value: !Ref ProjectName }, { Key: Service, Value: fcy-account-service }]
+
+Outputs:
+  DbInstanceId: { Value: !Ref Db, Export: { Name: !Sub '${ProjectName}-db-instance-id' } }
+  DbEndpoint: { Value: !GetAtt Db.Endpoint.Address, Export: { Name: !Sub '${ProjectName}-db-endpoint' } }
+  DbPort: { Value: !GetAtt Db.Endpoint.Port, Export: { Name: !Sub '${ProjectName}-db-port' } }
+  DbMasterSecretArn:
+    Description: Secrets Manager secret managed by RDS (keys - username, password)
+    Value: !GetAtt Db.MasterUserSecret.SecretArn
+    Export: { Name: !Sub '${ProjectName}-db-master-secret-arn' }
+  FxExchangeDbSecretArn: { Value: !Ref FxExchangeDbSecret, Export: { Name: !Sub '${ProjectName}-db-secret-fx-exchange' } }
+  TwdAccountDbSecretArn: { Value: !Ref TwdAccountDbSecret, Export: { Name: !Sub '${ProjectName}-db-secret-twd-account' } }
+  FxPositionDbSecretArn: { Value: !Ref FxPositionDbSecret, Export: { Name: !Sub '${ProjectName}-db-secret-fx-position' } }
+  FcyAccountDbSecretArn: { Value: !Ref FcyAccountDbSecret, Export: { Name: !Sub '${ProjectName}-db-secret-fcy-account' } }

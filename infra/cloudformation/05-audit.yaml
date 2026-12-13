@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  lz-poc / 05 - Audit. CloudTrail (management events) delivered to S3 and CloudWatch Logs,
+  plus the S3 bucket that also receives ALB access logs later.
+  Deployed before the network stacks so that every later deployment action is recorded.
+
+Parameters:
+  ProjectName: { Type: String, Default: lz-poc }
+  LogRetentionDays: { Type: Number, Default: 14 }
+  BucketExpirationDays:
+    Type: Number
+    Default: 30
+    Description: Objects in the log bucket are deleted after this many days
+
+Resources:
+  # ---------------- Log bucket ----------------
+  # 不開 versioning：PoC 拆除時只要清空物件就能刪除 bucket
+  LogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub '${ProjectName}-logs-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-logs
+            Status: Enabled
+            ExpirationInDays: !Ref BucketExpirationDays
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+  LogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt LogBucket.Arn
+              - !Sub '${LogBucket.Arn}/*'
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt LogBucket.Arn
+            Condition:
+              StringEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail'
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub '${LogBucket.Arn}/cloudtrail/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail'
+          # ALB access logs（由之後的 Ingress 設定啟用）。
+          # 較新的 Region 使用這個 service principal；ap-east-2 是否適用待查證。
+          - Sid: AlbAccessLogsWrite
+            Effect: Allow
+            Principal: { Service: logdelivery.elasticloadbalancing.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub '${LogBucket.Arn}/alb/AWSLogs/${AWS::AccountId}/*'
+
+  # ---------------- CloudTrail -> CloudWatch Logs ----------------
+  TrailLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/cloudtrail'
+      RetentionInDays: !Ref LogRetentionDays
+  TrailLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-cloudtrail-logs-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-cloudtrail-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt TrailLogGroup.Arn
+
+  # 只記錄管理事件（誰改了什麼設定）。單一 Region trail，資料留在台北。
+  # 注意：若帳號已有其他 trail 在記錄管理事件，這會是第二份副本，CloudTrail 會另外計費。
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: LogBucketPolicy
+    Properties:
+      TrailName: !Sub '${ProjectName}-trail'
+      IsLogging: true
+      S3BucketName: !Ref LogBucket
+      S3KeyPrefix: cloudtrail
+      IsMultiRegionTrail: false
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      CloudWatchLogsLogGroupArn: !GetAtt TrailLogGroup.Arn
+      CloudWatchLogsRoleArn: !GetAtt TrailLogRole.Arn
+      Tags: [{ Key: Project, Value: !Ref ProjectName }]
+
+Outputs:
+  LogBucketName: { Value: !Ref LogBucket, Export: { Name: !Sub '${ProjectName}-log-bucket' } }
+  TrailName: { Value: !Ref Trail, Export: { Name: !Sub '${ProjectName}-trail-name' } }
+  TrailLogGroupName: { Value: !Ref TrailLogGroup, Export: { Name: !Sub '${ProjectName}-trail-log-group' } }

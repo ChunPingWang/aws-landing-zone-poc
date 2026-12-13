@@ -1,0 +1,84 @@
+# 本機測試用：一個 PostgreSQL 加四個服務，不需要 AWS。
+#
+#   docker compose up --build          # 啟動（第一次會下載相依套件，需要幾分鐘）
+#   docker compose down -v             # 停止並清除資料
+#
+# 本機模式不驗證 JWT（JWT_ENABLED=false），密碼也只是本機用的固定值。
+# 部署到 EKS 時不使用這個檔案。
+x-db-env: &db-env
+  DB_HOST: postgres
+  DB_SSLMODE: disable
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: local-admin
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # 與 EKS 上的 db-init Job 執行同一支腳本
+  db-init:
+    image: postgres:16-alpine
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes:
+      - ../k8s/db-init/init.sh:/init.sh:ro
+    entrypoint: ["sh", "/init.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: local-admin
+      FX_EXCHANGE_DB_NAME: fx_exchange
+      FX_EXCHANGE_DB_USERNAME: fx_exchange
+      FX_EXCHANGE_DB_PASSWORD: local-fx-exchange
+      TWD_ACCOUNT_DB_NAME: twd_account
+      TWD_ACCOUNT_DB_USERNAME: twd_account
+      TWD_ACCOUNT_DB_PASSWORD: local-twd-account
+      FX_POSITION_DB_NAME: fx_position
+      FX_POSITION_DB_USERNAME: fx_position
+      FX_POSITION_DB_PASSWORD: local-fx-position
+      FCY_ACCOUNT_DB_NAME: fcy_account
+      FCY_ACCOUNT_DB_USERNAME: fcy_account
+      FCY_ACCOUNT_DB_PASSWORD: local-fcy-account
+
+  twd-account-service:
+    build: { context: ., args: { SERVICE: twd-account-service } }
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+    environment:
+      <<: *db-env
+      DB_PASSWORD: local-twd-account
+
+  fx-position-service:
+    build: { context: ., args: { SERVICE: fx-position-service } }
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+    environment:
+      <<: *db-env
+      DB_PASSWORD: local-fx-position
+
+  fcy-account-service:
+    build: { context: ., args: { SERVICE: fcy-account-service } }
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+    environment:
+      <<: *db-env
+      DB_PASSWORD: local-fcy-account
+
+  fx-exchange-service:
+    build: { context: ., args: { SERVICE: fx-exchange-service } }
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+      twd-account-service: { condition: service_started }
+      fx-position-service: { condition: service_started }
+      fcy-account-service: { condition: service_started }
+    environment:
+      <<: *db-env
+      DB_PASSWORD: local-fx-exchange
+      JWT_ENABLED: "false"
+    ports:
+      - "8080:8080"

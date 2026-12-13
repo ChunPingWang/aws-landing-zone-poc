@@ -1,0 +1,27 @@
+server:
+  port: 8080
+  error:
+    include-message: always      # 讓 orchestrator 的 saga log 看得到失敗原因
+
+spring:
+  application:
+    name: fcy-account-service
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:fcy_account}?sslmode=${DB_SSLMODE:require}
+    username: ${DB_USERNAME:fcy_account}
+    password: ${DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: 5
+  sql:
+    init:
+      mode: always               # 啟動時執行 schema.sql 與 data.sql（皆可重複執行）
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true

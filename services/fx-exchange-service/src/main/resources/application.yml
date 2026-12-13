@@ -1,0 +1,45 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: fx-exchange-service
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:fx_exchange}?sslmode=${DB_SSLMODE:require}
+    username: ${DB_USERNAME:fx_exchange}
+    password: ${DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: 5
+  sql:
+    init:
+      mode: always               # 啟動時執行 schema.sql（可重複執行）
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # Cognito user pool 的 issuer：https://cognito-idp.<region>.amazonaws.com/<user-pool-id>
+          issuer-uri: ${JWT_ISSUER_URI:}
+
+app:
+  security:
+    # 只有在本機測試時才設為 false（不驗證 JWT）。部署到 EKS 時不要設定這個變數。
+    jwt-enabled: ${JWT_ENABLED:true}
+  # 牌告匯率（1 單位外幣 = 多少臺幣）。PoC 用固定值。
+  rates:
+    USD: 32.50
+    JPY: 0.21
+    EUR: 35.10
+  participants:
+    twd-account-url: ${TWD_ACCOUNT_URL:http://twd-account-service:8080}
+    fx-position-url: ${FX_POSITION_URL:http://fx-position-service:8080}
+    fcy-account-url: ${FCY_ACCOUNT_URL:http://fcy-account-service:8080}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
